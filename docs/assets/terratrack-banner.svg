@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="300" viewBox="0 0 1200 300" role="img" aria-labelledby="title desc">
+  <title id="title">TerraTrack</title>
+  <desc id="desc">AWS Terraform network exposure, drift, and runtime assurance CLI reconciling plan, state, live AWS, and VPC Flow Logs.</desc>
+  <defs>
+    <marker id="arrow" markerWidth="8" markerHeight="8" refX="7" refY="4" orient="auto">
+      <path d="M0 0L8 4 0 8Z" fill="#34D399"/>
+    </marker>
+  </defs>
+
+  <rect width="1200" height="300" rx="16" fill="#0D1117"/>
+  <rect x="1" y="1" width="1198" height="298" rx="15" fill="none" stroke="#26313E" stroke-width="1.5"/>
+
+  <!-- Four-strata TerraTrack emblem -->
+  <g transform="translate(52 46)">
+    <rect width="52" height="52" rx="10" fill="#151C24" stroke="#2D3B4B" stroke-width="1.5"/>
+    <path d="M12 16L26 10L40 16L26 22Z" fill="#34D399" fill-opacity="0.22" stroke="#34D399" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M12 24L26 30L40 24" fill="none" stroke="#34D399" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M12 32L26 38L40 32" fill="none" stroke="#F59E0B" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M12 40L26 46L40 40" fill="none" stroke="#94A3B8" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+
+  <text x="122" y="68" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="600">OPEN SOURCE  /  AWS TERRAFORM ASSURANCE</text>
+  <text x="122" y="90" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">READ-ONLY  /  AGENTLESS  /  FAIL-CLOSED CI</text>
+
+  <text x="52" y="176" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="74" font-weight="700" letter-spacing="-2">Terra<tspan fill="#34D399">Track</tspan></text>
+  <text x="54" y="218" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="21" font-weight="400">From plan to live AWS. From configuration to runtime proof.</text>
+
+  <!-- Quiet command strip -->
+  <line x1="54" y1="246" x2="540" y2="246" stroke="#26313E" stroke-width="1"/>
+  <text x="54" y="271" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600">scan</text>
+  <text x="108" y="271" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">|</text>
+  <text x="128" y="271" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600">compare</text>
+  <text x="206" y="271" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">|</text>
+  <text x="226" y="271" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600">analyze</text>
+  <text x="304" y="271" fill="#475569" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">|</text>
+  <text x="324" y="271" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="600">doctor</text>
+
+  <!-- Right 4-layer convergence schematic -->
+  <g transform="translate(696 34)">
+    <rect x="0" y="0" width="176" height="44" rx="8" fill="#151C24" stroke="#2D3B4B" stroke-width="1.2"/>
+    <text x="16" y="20" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">01  PLAN</text>
+    <text x="16" y="35" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">plan.json intent</text>
+
+    <rect x="0" y="62" width="176" height="44" rx="8" fill="#151C24" stroke="#2D3B4B" stroke-width="1.2"/>
+    <text x="16" y="82" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">02  STATE</text>
+    <text x="16" y="97" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">tfstate / prior</text>
+
+    <rect x="0" y="124" width="176" height="44" rx="8" fill="#151C24" stroke="#2D3B4B" stroke-width="1.2"/>
+    <text x="16" y="144" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">03  LIVE AWS</text>
+    <text x="16" y="159" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">read-only EC2/RDS</text>
+
+    <rect x="0" y="186" width="176" height="44" rx="8" fill="#151C24" stroke="#2D3B4B" stroke-width="1.2"/>
+    <text x="16" y="206" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">04  FLOW LOGS</text>
+    <text x="16" y="221" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">JSON / CW Insights</text>
+
+    <!-- Convergence lines -->
+    <path d="M176 22H214V115H246" fill="none" stroke="#475569" stroke-width="1.6"/>
+    <path d="M176 84H214" fill="none" stroke="#475569" stroke-width="1.6"/>
+    <path d="M176 146H214" fill="none" stroke="#475569" stroke-width="1.6"/>
+    <path d="M176 208H214V115" fill="none" stroke="#475569" stroke-width="1.6"/>
+    <line x1="214" y1="115" x2="246" y2="115" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrow)"/>
+
+    <!-- Assurance Engine box -->
+    <rect x="256" y="64" width="204" height="102" rx="10" fill="#151C24" stroke="#34D399" stroke-width="1.5"/>
+    <text x="272" y="92" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">VERIFIED REPORT</text>
+    <text x="272" y="114" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">confirmed / inferred</text>
+    <text x="272" y="131" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">not_verified (explicit)</text>
+    <text x="272" y="150" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">JSON v1  |  exit 0..4</text>
+  </g>
+</svg>

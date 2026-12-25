@@ -1,0 +1,75 @@
+{
+  "format_version": "1.2",
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "expressions": {
+          "region": {
+            "constant_value": "us-east-1"
+          }
+        }
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_vpc.main",
+          "mode": "managed",
+          "type": "aws_vpc",
+          "name": "main",
+          "values": {
+            "id": "vpc-shadow01",
+            "cidr_block": "10.60.0.0/16"
+          }
+        },
+        {
+          "address": "aws_subnet.private",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "private",
+          "values": {
+            "id": "subnet-shadow01",
+            "vpc_id": "vpc-shadow01",
+            "cidr_block": "10.60.10.0/24",
+            "map_public_ip_on_launch": false
+          }
+        },
+        {
+          "address": "aws_security_group.app",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "app",
+          "values": {
+            "id": "sg-shadow01",
+            "name": "shadow-app-sg",
+            "vpc_id": "vpc-shadow01",
+            "ingress": [
+              {
+                "protocol": "tcp",
+                "from_port": 443,
+                "to_port": 443,
+                "cidr_blocks": ["10.60.0.0/24"]
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_instance.app",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "app",
+          "values": {
+            "id": "i-shadow01",
+            "arn": "arn:aws:ec2:us-east-1:123456789012:instance/i-shadow01",
+            "subnet_id": "subnet-shadow01",
+            "vpc_security_group_ids": ["sg-shadow01"],
+            "associate_public_ip_address": false
+          }
+        }
+      ]
+    }
+  }
+}

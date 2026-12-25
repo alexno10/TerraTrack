@@ -1,0 +1,107 @@
+{
+  "format_version": "1.2",
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "expressions": {
+          "region": {
+            "constant_value": "us-east-1"
+          }
+        }
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_vpc.main",
+          "mode": "managed",
+          "type": "aws_vpc",
+          "name": "main",
+          "values": {
+            "id": "vpc-drift03",
+            "cidr_block": "10.70.0.0/16"
+          }
+        },
+        {
+          "address": "aws_internet_gateway.main",
+          "mode": "managed",
+          "type": "aws_internet_gateway",
+          "name": "main",
+          "values": {
+            "id": "igw-drift03",
+            "vpc_id": "vpc-drift03"
+          }
+        },
+        {
+          "address": "aws_subnet.private",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "private",
+          "values": {
+            "id": "subnet-drift03",
+            "vpc_id": "vpc-drift03",
+            "cidr_block": "10.70.10.0/24",
+            "map_public_ip_on_launch": false
+          }
+        },
+        {
+          "address": "aws_route_table.private",
+          "mode": "managed",
+          "type": "aws_route_table",
+          "name": "private",
+          "values": {
+            "id": "rtb-drift03",
+            "vpc_id": "vpc-drift03",
+            "route": []
+          }
+        },
+        {
+          "address": "aws_route_table_association.private",
+          "mode": "managed",
+          "type": "aws_route_table_association",
+          "name": "private",
+          "values": {
+            "id": "rtbassoc-drift03",
+            "route_table_id": "rtb-drift03",
+            "subnet_id": "subnet-drift03"
+          }
+        },
+        {
+          "address": "aws_security_group.worker",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "worker",
+          "values": {
+            "id": "sg-drift03",
+            "name": "worker-sg",
+            "vpc_id": "vpc-drift03",
+            "ingress": [
+              {
+                "protocol": "tcp",
+                "from_port": 22,
+                "to_port": 22,
+                "cidr_blocks": ["10.70.0.0/24"]
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_instance.worker",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "worker",
+          "values": {
+            "id": "i-drift03",
+            "arn": "arn:aws:ec2:us-east-1:123456789012:instance/i-drift03",
+            "subnet_id": "subnet-drift03",
+            "vpc_security_group_ids": ["sg-drift03"],
+            "associate_public_ip_address": false
+          }
+        }
+      ]
+    }
+  }
+}

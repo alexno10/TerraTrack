@@ -1,0 +1,55 @@
+{
+  "account_id": "123456789012",
+  "region": "us-east-1",
+  "vpcs": [
+    { "id": "vpc-noflow01", "cidr": "10.80.0.0/16" }
+  ],
+  "subnets": [
+    { "id": "subnet-noflow01", "vpc_id": "vpc-noflow01", "cidr": "10.80.1.0/24", "az": "us-east-1a" }
+  ],
+  "igws": [
+    { "id": "igw-noflow01", "vpc_id": "vpc-noflow01" }
+  ],
+  "route_tables": [
+    {
+      "id": "rtb-noflow01",
+      "vpc_id": "vpc-noflow01",
+      "subnet_ids": ["subnet-noflow01"],
+      "routes": [
+        { "dest": "0.0.0.0/0", "gateway_id": "igw-noflow01", "state": "active" }
+      ]
+    }
+  ],
+  "security_groups": [
+    { "id": "sg-noflow01", "vpc_id": "vpc-noflow01", "name": "noflow-db-sg" }
+  ],
+  "security_group_rules": [
+    { "sg_id": "sg-noflow01", "protocol": "tcp", "from_port": 5432, "to_port": 5432, "cidr_ipv4": "0.0.0.0/0" }
+  ],
+  "db_subnet_groups": [
+    { "name": "noflow-subnets", "vpc_id": "vpc-noflow01", "subnet_ids": ["subnet-noflow01"] }
+  ],
+  "db_instances": [
+    {
+      "id": "orders-db-noflow",
+      "vpc_id": "vpc-noflow01",
+      "subnet_group": "noflow-subnets",
+      "subnet_ids": ["subnet-noflow01"],
+      "sg_ids": ["sg-noflow01"],
+      "publicly_accessible": true,
+      "port": 5432
+    }
+  ],
+  "enis": [
+    {
+      "id": "eni-noflow01",
+      "vpc_id": "vpc-noflow01",
+      "subnet_id": "subnet-noflow01",
+      "az": "us-east-1a",
+      "sg_ids": ["sg-noflow01"],
+      "description": "RDSNetworkInterface",
+      "private_ip": "10.80.1.30"
+    }
+  ],
+  "flow_logs": []
+}

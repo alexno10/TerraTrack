@@ -1,0 +1,126 @@
+{
+  "format_version": "1.2",
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "expressions": {
+          "region": {
+            "constant_value": "us-east-1"
+          }
+        }
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_vpc.main",
+          "mode": "managed",
+          "type": "aws_vpc",
+          "name": "main",
+          "values": {
+            "id": "vpc-noflow01",
+            "cidr_block": "10.80.0.0/16"
+          }
+        },
+        {
+          "address": "aws_internet_gateway.main",
+          "mode": "managed",
+          "type": "aws_internet_gateway",
+          "name": "main",
+          "values": {
+            "id": "igw-noflow01",
+            "vpc_id": "vpc-noflow01"
+          }
+        },
+        {
+          "address": "aws_subnet.public",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "public",
+          "values": {
+            "id": "subnet-noflow01",
+            "vpc_id": "vpc-noflow01",
+            "cidr_block": "10.80.1.0/24",
+            "availability_zone": "us-east-1a",
+            "map_public_ip_on_launch": true
+          }
+        },
+        {
+          "address": "aws_route_table.public",
+          "mode": "managed",
+          "type": "aws_route_table",
+          "name": "public",
+          "values": {
+            "id": "rtb-noflow01",
+            "vpc_id": "vpc-noflow01",
+            "route": [
+              {
+                "cidr_block": "0.0.0.0/0",
+                "gateway_id": "igw-noflow01"
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_route_table_association.public",
+          "mode": "managed",
+          "type": "aws_route_table_association",
+          "name": "public",
+          "values": {
+            "id": "rtbassoc-noflow01",
+            "route_table_id": "rtb-noflow01",
+            "subnet_id": "subnet-noflow01"
+          }
+        },
+        {
+          "address": "aws_db_subnet_group.db",
+          "mode": "managed",
+          "type": "aws_db_subnet_group",
+          "name": "db",
+          "values": {
+            "id": "noflow-subnets",
+            "name": "noflow-subnets",
+            "subnet_ids": ["subnet-noflow01"]
+          }
+        },
+        {
+          "address": "aws_security_group.db",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "db",
+          "values": {
+            "id": "sg-noflow01",
+            "name": "noflow-db-sg",
+            "vpc_id": "vpc-noflow01",
+            "ingress": [
+              {
+                "protocol": "tcp",
+                "from_port": 5432,
+                "to_port": 5432,
+                "cidr_blocks": ["0.0.0.0/0"]
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_db_instance.orders",
+          "mode": "managed",
+          "type": "aws_db_instance",
+          "name": "orders",
+          "values": {
+            "id": "db-NOFLOW01",
+            "identifier": "orders-db-noflow",
+            "arn": "arn:aws:rds:us-east-1:123456789012:db:orders-db-noflow",
+            "publicly_accessible": true,
+            "db_subnet_group_name": "noflow-subnets",
+            "vpc_security_group_ids": ["sg-noflow01"],
+            "port": 5432
+          }
+        }
+      ]
+    }
+  }
+}

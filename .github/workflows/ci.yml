@@ -1,0 +1,83 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+
+      - name: Verify modules and formatting
+        run: |
+          go mod verify
+          unfmt="$(gofmt -l .)"
+          if [ -n "${unfmt}" ]; then
+            echo "Files not gofmt-formatted:" >&2
+            echo "${unfmt}" >&2
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector
+        run: go test -mod=readonly -race ./...
+
+      - name: Cross-compile binaries
+        run: |
+          GOOS=linux GOARCH=amd64 go build -mod=readonly -o /dev/null .
+          GOOS=linux GOARCH=arm64 go build -mod=readonly -o /dev/null .
+          GOOS=darwin GOARCH=amd64 go build -mod=readonly -o /dev/null .
+          GOOS=darwin GOARCH=arm64 go build -mod=readonly -o /dev/null .
+          GOOS=windows GOARCH=amd64 go build -mod=readonly -o /dev/null .
+          GOOS=windows GOARCH=arm64 go build -mod=readonly -o /dev/null .
+
+  action-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Smoke test GitHub Action (mitigated fixture, expect exit 0)
+        id: mitigated
+        uses: ./
+        with:
+          command: scan
+          plan: testdata/fixtures/mitigated-sg/plan.json
+          fail-on: medium
+          output: json
+          no-timestamp: "true"
+          report-file: /tmp/terratrack-mitigated.json
+
+      - name: Verify mitigated Action outputs
+        run: |
+          test "${{ steps.mitigated.outputs.exit-code }}" = "0"
+          test "${{ steps.mitigated.outputs.findings-total }}" = "1"
+          test -s /tmp/terratrack-mitigated.json
+
+      - name: Smoke test GitHub Action (exposed fixture, report-only)
+        id: exposed
+        uses: ./
+        with:
+          command: scan
+          plan: testdata/fixtures/fresh-plan-unknowns/plan.json
+          fail-on: none
+          output: json
+          no-timestamp: "true"
+          report-file: /tmp/terratrack-exposed.json
+
+      - name: Verify exposed Action outputs
+        run: |
+          test "${{ steps.exposed.outputs.exit-code }}" = "0"
+          test "${{ steps.exposed.outputs.findings-total }}" = "1"
+          test "${{ steps.exposed.outputs.critical-count }}" = "1"
+          test -s /tmp/terratrack-exposed.json

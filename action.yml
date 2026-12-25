@@ -1,0 +1,274 @@
+name: "TerraTrack"
+description: "Run TerraTrack network exposure, drift, and runtime assurance checks for AWS Terraform."
+author: "alexno10"
+
+branding:
+  icon: "shield"
+  color: "green"
+
+inputs:
+  command:
+    description: "TerraTrack subcommand to run: scan, compare, analyze, or doctor."
+    required: false
+    default: "scan"
+  plan:
+    description: "Path to Terraform plan JSON (terraform show -json). Required for scan and compare; optional for analyze."
+    required: false
+    default: ""
+  state:
+    description: "Optional path to local terraform.tfstate (v4) JSON file (compare, analyze)."
+    required: false
+    default: ""
+  live:
+    description: "Enable read-only live AWS API inspection (true/false). Required for analyze."
+    required: false
+    default: "false"
+  region:
+    description: "AWS region override (compare, analyze, doctor)."
+    required: false
+    default: ""
+  profile:
+    description: "AWS shared config profile (compare, analyze, doctor)."
+    required: false
+    default: ""
+  vpc-id:
+    description: "Optional comma- or newline-separated VPC IDs to scope live AWS inspection."
+    required: false
+    default: ""
+  runtime-evidence:
+    description: "Optional path to normalized VPC Flow Logs JSON (v1) for offline runtime correlation."
+    required: false
+    default: ""
+  runtime-cw-log-group:
+    description: "Optional CloudWatch Logs group name for VPC Flow Logs Insights queries (requires live: true)."
+    required: false
+    default: ""
+  runtime-window:
+    description: "Lookback window for CloudWatch Flow Log queries (e.g., 24h, 7d, 14d)."
+    required: false
+    default: "7d"
+  runtime-min-window:
+    description: "Minimum continuous Flow Log window required to confirm TT-NET-004."
+    required: false
+    default: "7d"
+  runtime-cw-timeout:
+    description: "Maximum wait time for CloudWatch Logs Insights query completion."
+    required: false
+    default: "60s"
+  fail-on:
+    description: "Exit 1 on findings at or above severity (critical, high, medium, low, info, none)."
+    required: false
+    default: "medium"
+  output:
+    description: "Output format: text or json."
+    required: false
+    default: "text"
+  compact:
+    description: "Use compact single-line-per-finding terminal output (true/false)."
+    required: false
+    default: "false"
+  no-timestamp:
+    description: "Omit timestamp from JSON output for deterministic diffs (true/false)."
+    required: false
+    default: "false"
+  report-file:
+    description: "Optional file path to write the TerraTrack stdout report."
+    required: false
+    default: ""
+  summary:
+    description: "Append a concise Markdown summary to GITHUB_STEP_SUMMARY when running JSON output (true/false)."
+    required: false
+    default: "true"
+  go-version:
+    description: "Go toolchain version used to build TerraTrack from the action repository."
+    required: false
+    default: "1.24"
+
+outputs:
+  exit-code:
+    description: "TerraTrack exit code (0=clean, 1=policy failed, 2=invalid input, 3=operational error, 4=assurance incomplete)."
+    value: ${{ steps.run.outputs.exit-code }}
+  report-path:
+    description: "Path to the saved report file (empty when report-file is unset)."
+    value: ${{ steps.run.outputs.report-path }}
+  findings-total:
+    description: "Total number of findings (populated when output is json and a report was produced)."
+    value: ${{ steps.run.outputs.findings-total }}
+  critical-count:
+    description: "Number of critical findings (populated when output is json and a report was produced)."
+    value: ${{ steps.run.outputs.critical-count }}
+  high-count:
+    description: "Number of high findings (populated when output is json and a report was produced)."
+    value: ${{ steps.run.outputs.high-count }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Set up Go
+      uses: actions/setup-go@v5
+      with:
+        go-version: ${{ inputs.go-version }}
+        cache: false
+
+    - name: Build TerraTrack
+      shell: bash
+      run: |
+        set -euo pipefail
+        mkdir -p "${RUNNER_TEMP}/terratrack-bin"
+        go build -C "${GITHUB_ACTION_PATH}" -mod=readonly -trimpath -ldflags="-s -w" \
+          -o "${RUNNER_TEMP}/terratrack-bin/terratrack" .
+
+    - name: Run TerraTrack
+      id: run
+      shell: bash
+      env:
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_PLAN: ${{ inputs.plan }}
+        INPUT_STATE: ${{ inputs.state }}
+        INPUT_LIVE: ${{ inputs.live }}
+        INPUT_REGION: ${{ inputs.region }}
+        INPUT_PROFILE: ${{ inputs.profile }}
+        INPUT_VPC_ID: ${{ inputs.vpc-id }}
+        INPUT_RUNTIME_EVIDENCE: ${{ inputs.runtime-evidence }}
+        INPUT_RUNTIME_CW_LOG_GROUP: ${{ inputs.runtime-cw-log-group }}
+        INPUT_RUNTIME_WINDOW: ${{ inputs.runtime-window }}
+        INPUT_RUNTIME_MIN_WINDOW: ${{ inputs.runtime-min-window }}
+        INPUT_RUNTIME_CW_TIMEOUT: ${{ inputs.runtime-cw-timeout }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_COMPACT: ${{ inputs.compact }}
+        INPUT_NO_TIMESTAMP: ${{ inputs.no-timestamp }}
+        INPUT_REPORT_FILE: ${{ inputs.report-file }}
+        INPUT_SUMMARY: ${{ inputs.summary }}
+      run: |
+        set -uo pipefail
+        bin="${RUNNER_TEMP}/terratrack-bin/terratrack"
+        args=()
+
+        case "${INPUT_COMMAND}" in
+          scan)
+            args+=("scan")
+            if [ -n "${INPUT_PLAN}" ]; then
+              args+=("${INPUT_PLAN}")
+            fi
+            args+=("--fail-on" "${INPUT_FAIL_ON}")
+            args+=("--output" "${INPUT_OUTPUT}")
+            args+=("--no-color")
+            if [ "${INPUT_COMPACT}" = "true" ]; then args+=("--compact"); fi
+            if [ "${INPUT_NO_TIMESTAMP}" = "true" ]; then args+=("--no-timestamp"); fi
+            ;;
+          compare)
+            args+=("compare")
+            if [ -n "${INPUT_PLAN}" ]; then
+              args+=("${INPUT_PLAN}")
+            fi
+            if [ -n "${INPUT_STATE}" ]; then args+=("--state" "${INPUT_STATE}"); fi
+            if [ "${INPUT_LIVE}" = "true" ]; then args+=("--live"); fi
+            if [ -n "${INPUT_REGION}" ]; then args+=("--region" "${INPUT_REGION}"); fi
+            if [ -n "${INPUT_PROFILE}" ]; then args+=("--profile" "${INPUT_PROFILE}"); fi
+            if [ -n "${INPUT_VPC_ID}" ]; then
+              while IFS= read -r vpc; do
+                vpc="${vpc#"${vpc%%[![:space:]]*}"}"
+                vpc="${vpc%"${vpc##*[![:space:]]}"}"
+                if [ -n "${vpc}" ]; then args+=("--vpc-id" "${vpc}"); fi
+              done < <(printf '%s\n' "${INPUT_VPC_ID}" | tr ',' '\n')
+            fi
+            if [ -n "${INPUT_RUNTIME_EVIDENCE}" ]; then args+=("--runtime-evidence" "${INPUT_RUNTIME_EVIDENCE}"); fi
+            if [ -n "${INPUT_RUNTIME_CW_LOG_GROUP}" ]; then args+=("--runtime-cw-log-group" "${INPUT_RUNTIME_CW_LOG_GROUP}"); fi
+            args+=("--runtime-window" "${INPUT_RUNTIME_WINDOW}")
+            args+=("--runtime-min-window" "${INPUT_RUNTIME_MIN_WINDOW}")
+            args+=("--runtime-cw-timeout" "${INPUT_RUNTIME_CW_TIMEOUT}")
+            args+=("--fail-on" "${INPUT_FAIL_ON}")
+            args+=("--output" "${INPUT_OUTPUT}")
+            args+=("--no-color")
+            if [ "${INPUT_COMPACT}" = "true" ]; then args+=("--compact"); fi
+            if [ "${INPUT_NO_TIMESTAMP}" = "true" ]; then args+=("--no-timestamp"); fi
+            ;;
+          analyze)
+            args+=("analyze")
+            if [ "${INPUT_LIVE}" = "true" ]; then args+=("--live"); fi
+            if [ -n "${INPUT_PLAN}" ]; then args+=("--plan" "${INPUT_PLAN}"); fi
+            if [ -n "${INPUT_STATE}" ]; then args+=("--state" "${INPUT_STATE}"); fi
+            if [ -n "${INPUT_REGION}" ]; then args+=("--region" "${INPUT_REGION}"); fi
+            if [ -n "${INPUT_PROFILE}" ]; then args+=("--profile" "${INPUT_PROFILE}"); fi
+            if [ -n "${INPUT_VPC_ID}" ]; then
+              while IFS= read -r vpc; do
+                vpc="${vpc#"${vpc%%[![:space:]]*}"}"
+                vpc="${vpc%"${vpc##*[![:space:]]}"}"
+                if [ -n "${vpc}" ]; then args+=("--vpc-id" "${vpc}"); fi
+              done < <(printf '%s\n' "${INPUT_VPC_ID}" | tr ',' '\n')
+            fi
+            if [ -n "${INPUT_RUNTIME_EVIDENCE}" ]; then args+=("--runtime-evidence" "${INPUT_RUNTIME_EVIDENCE}"); fi
+            if [ -n "${INPUT_RUNTIME_CW_LOG_GROUP}" ]; then args+=("--runtime-cw-log-group" "${INPUT_RUNTIME_CW_LOG_GROUP}"); fi
+            args+=("--runtime-window" "${INPUT_RUNTIME_WINDOW}")
+            args+=("--runtime-min-window" "${INPUT_RUNTIME_MIN_WINDOW}")
+            args+=("--runtime-cw-timeout" "${INPUT_RUNTIME_CW_TIMEOUT}")
+            args+=("--fail-on" "${INPUT_FAIL_ON}")
+            args+=("--output" "${INPUT_OUTPUT}")
+            args+=("--no-color")
+            if [ "${INPUT_COMPACT}" = "true" ]; then args+=("--compact"); fi
+            if [ "${INPUT_NO_TIMESTAMP}" = "true" ]; then args+=("--no-timestamp"); fi
+            ;;
+          doctor)
+            args+=("doctor")
+            if [ -n "${INPUT_REGION}" ]; then args+=("--region" "${INPUT_REGION}"); fi
+            if [ -n "${INPUT_PROFILE}" ]; then args+=("--profile" "${INPUT_PROFILE}"); fi
+            if [ -n "${INPUT_RUNTIME_CW_LOG_GROUP}" ]; then args+=("--runtime-cw-log-group" "${INPUT_RUNTIME_CW_LOG_GROUP}"); fi
+            args+=("--output" "${INPUT_OUTPUT}")
+            args+=("--no-color")
+            ;;
+          *)
+            echo "error: unsupported command '${INPUT_COMMAND}' (expected scan, compare, analyze, or doctor)" >&2
+            echo "exit-code=2" >> "${GITHUB_OUTPUT}"
+            exit 2
+            ;;
+        esac
+
+        tmp_out="${RUNNER_TEMP}/terratrack-stdout.out"
+        "${bin}" "${args[@]}" > "${tmp_out}"
+        rc=$?
+
+        cat "${tmp_out}"
+
+        report_path=""
+        if [ -n "${INPUT_REPORT_FILE}" ]; then
+          mkdir -p "$(dirname "${INPUT_REPORT_FILE}")"
+          cp "${tmp_out}" "${INPUT_REPORT_FILE}"
+          report_path="${INPUT_REPORT_FILE}"
+        fi
+
+        findings_total=""
+        critical_count=""
+        high_count=""
+        if [ "${INPUT_OUTPUT}" = "json" ] && [ "${INPUT_COMMAND}" != "doctor" ] && [ -s "${tmp_out}" ] && command -v jq >/dev/null 2>&1; then
+          if jq -e '.summary' "${tmp_out}" >/dev/null 2>&1; then
+            findings_total="$(jq -r '.summary.findings_total // 0' "${tmp_out}")"
+            critical_count="$(jq -r '.summary.by_severity.critical // 0' "${tmp_out}")"
+            high_count="$(jq -r '.summary.by_severity.high // 0' "${tmp_out}")"
+            if [ "${INPUT_SUMMARY}" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### TerraTrack (${INPUT_COMMAND})"
+                echo ""
+                echo "| Metric | Value |"
+                echo "| :--- | :---: |"
+                echo "| Exit code | \`${rc}\` |"
+                echo "| Total findings | ${findings_total} |"
+                echo "| Critical | ${critical_count} |"
+                echo "| High | ${high_count} |"
+                echo "| Medium | $(jq -r '.summary.by_severity.medium // 0' "${tmp_out}") |"
+                echo "| Low / Info | $(jq -r '(.summary.by_severity.low // 0) + (.summary.by_severity.info // 0)' "${tmp_out}") |"
+                echo "| Failed checks | $(jq -r '.summary.checks.failed // 0' "${tmp_out}") |"
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
+          fi
+        fi
+
+        {
+          echo "exit-code=${rc}"
+          echo "report-path=${report_path}"
+          echo "findings-total=${findings_total}"
+          echo "critical-count=${critical_count}"
+          echo "high-count=${high_count}"
+        } >> "${GITHUB_OUTPUT}"
+
+        exit "${rc}"

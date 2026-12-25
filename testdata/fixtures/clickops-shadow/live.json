@@ -1,0 +1,36 @@
+{
+  "account_id": "123456789012",
+  "region": "us-east-1",
+  "vpcs": [
+    { "id": "vpc-shadow01", "cidr": "10.60.0.0/16" }
+  ],
+  "subnets": [
+    { "id": "subnet-shadow01", "vpc_id": "vpc-shadow01", "cidr": "10.60.10.0/24", "az": "us-east-1a" }
+  ],
+  "security_groups": [
+    { "id": "sg-shadow01", "vpc_id": "vpc-shadow01", "name": "shadow-app-sg" }
+  ],
+  "security_group_rules": [
+    { "sg_id": "sg-shadow01", "protocol": "tcp", "from_port": 443, "to_port": 443, "cidr_ipv4": "10.60.0.0/24" },
+    { "sg_id": "sg-shadow01", "protocol": "tcp", "from_port": 22, "to_port": 22, "cidr_ipv4": "0.0.0.0/0" }
+  ],
+  "instances": [
+    {
+      "id": "i-shadow01",
+      "vpc_id": "vpc-shadow01",
+      "subnet_id": "subnet-shadow01",
+      "sg_ids": ["sg-shadow01"],
+      "eni_id": "eni-shadow01",
+      "private_ip": "10.60.10.20"
+    }
+  ],
+  "flow_logs": [
+    {
+      "resource_id": "vpc-shadow01",
+      "status": "ACTIVE",
+      "traffic_type": "ALL",
+      "created_at": "2026-11-01T00:00:00Z",
+      "log_format": "${version} ${interface-id} ${srcaddr} ${dstaddr} ${dstport} ${protocol} ${packets} ${bytes} ${action} ${flow-direction} ${tcp-flags}"
+    }
+  ]
+}

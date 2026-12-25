@@ -1,0 +1,40 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="520" viewBox="0 0 1200 520" role="img" aria-labelledby="title desc">
+  <title id="title">TerraTrack real CLI output excerpt</title>
+  <desc id="desc">Verified output from running terratrack compare on testdata/fixtures/exposed-rds with plan, state, and runtime Flow Log evidence, producing confirmed CRITICAL TT-NET-003 superseding TT-NET-001.</desc>
+
+  <rect width="1200" height="520" rx="16" fill="#0D1117"/>
+  <rect x="1" y="1" width="1198" height="518" rx="15" fill="none" stroke="#26313E" stroke-width="1.5"/>
+
+  <!-- Flat header bar (no decorative traffic lights) -->
+  <path d="M16 1H1184A15 15 0 0 1 1199 16V48H1V16A15 15 0 0 1 16 1Z" fill="#151C24"/>
+  <line x1="1" y1="48" x2="1199" y2="48" stroke="#26313E" stroke-width="1"/>
+  <text x="28" y="30" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700">CLI TRANSCRIPT  /  terratrack compare</text>
+  <text x="1172" y="30" fill="#F87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13" font-weight="700" text-anchor="end">exit 1  (threshold: medium)</text>
+
+  <!-- Command -->
+  <text x="28" y="82" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="600">$ terratrack compare testdata/fixtures/exposed-rds/plan.json \</text>
+  <text x="28" y="104" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="600">    --state testdata/fixtures/exposed-rds/terraform.tfstate \</text>
+  <text x="28" y="126" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="600">    --runtime-evidence testdata/fixtures/exposed-rds/runtime-evidence.json --no-color</text>
+
+  <!-- Report header & summary -->
+  <text x="28" y="164" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">terratrack 0.1.0 (schema v1)</text>
+  <text x="28" y="188" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">Mode: compare   |   runtime_evidence: enabled source=file window_hours=336</text>
+  <text x="28" y="212" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">Summary: findings_total=1  critical=1  confirmed=1  checks: completed=6 skipped=2 failed=0</text>
+
+  <line x1="28" y1="232" x2="1172" y2="232" stroke="#26313E" stroke-width="1"/>
+
+  <!-- Finding block -->
+  <text x="28" y="264" fill="#F87171" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="15.5" font-weight="700">[CRITICAL] TT-NET-003 [confirmed] Confirmed active external traffic on exposed sensitive port tcp/5432</text>
+  <text x="48" y="292" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">resource:    aws_db_instance.orders_db (orders-db-prod) [aws_db_instance]</text>
+  <text x="48" y="316" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">supersedes:  TT-NET-001</text>
+
+  <text x="48" y="344" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5" font-weight="700">evidence:</text>
+  <text x="68" y="368" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5">declared: publicly_accessible=true, public subnet [subnet-exposed01] (IGW igw-exposed01), 0.0.0.0/0:5432</text>
+  <text x="68" y="390" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5">state:    publicly_accessible=true, public subnet [subnet-exposed01] (IGW igw-exposed01), 0.0.0.0/0:5432</text>
+  <text x="68" y="414" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14" font-weight="700">runtime:  142 ACCEPT ingress packets (28400 bytes) from public CIDRs [198.51.100.0/24] on tcp/5432 over 14d</text>
+
+  <text x="48" y="446" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13.5">remediation: Set publicly_accessible = false, place the DB subnet group in private subnets, and restrict SG ingress.</text>
+
+  <line x1="28" y1="474" x2="1172" y2="474" stroke="#26313E" stroke-width="1"/>
+  <text x="28" y="498" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">Reproducible locally: go run . compare testdata/fixtures/exposed-rds/plan.json --state ... --runtime-evidence ...</text>
+</svg>

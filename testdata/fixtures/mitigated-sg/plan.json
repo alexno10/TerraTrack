@@ -1,0 +1,84 @@
+{
+  "format_version": "1.2",
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_vpc.main",
+          "mode": "managed",
+          "type": "aws_vpc",
+          "name": "main",
+          "values": {
+            "id": "vpc-mitigated01",
+            "cidr_block": "10.30.0.0/16"
+          }
+        },
+        {
+          "address": "aws_subnet.private",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "private",
+          "values": {
+            "id": "subnet-mitigated01",
+            "vpc_id": "vpc-mitigated01",
+            "cidr_block": "10.30.10.0/24",
+            "map_public_ip_on_launch": false
+          }
+        },
+        {
+          "address": "aws_route_table.private",
+          "mode": "managed",
+          "type": "aws_route_table",
+          "name": "private",
+          "values": {
+            "id": "rtb-mitigated01",
+            "vpc_id": "vpc-mitigated01",
+            "route": []
+          }
+        },
+        {
+          "address": "aws_route_table_association.private",
+          "mode": "managed",
+          "type": "aws_route_table_association",
+          "name": "private",
+          "values": {
+            "id": "rtbassoc-mitigated01",
+            "route_table_id": "rtb-mitigated01",
+            "subnet_id": "subnet-mitigated01"
+          }
+        },
+        {
+          "address": "aws_security_group.internal",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "internal",
+          "values": {
+            "id": "sg-mitigated01",
+            "name": "internal-sg",
+            "vpc_id": "vpc-mitigated01",
+            "ingress": [
+              {
+                "protocol": "tcp",
+                "from_port": 5432,
+                "to_port": 5432,
+                "cidr_blocks": ["0.0.0.0/0"]
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_instance.internal",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "internal",
+          "values": {
+            "id": "i-mitigated01",
+            "subnet_id": "subnet-mitigated01",
+            "vpc_security_group_ids": ["sg-mitigated01"],
+            "associate_public_ip_address": false
+          }
+        }
+      ]
+    }
+  }
+}
