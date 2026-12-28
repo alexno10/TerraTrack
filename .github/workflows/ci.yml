@@ -4,17 +4,21 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test-and-build:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version: "1.24"
+          go-version: "stable"
+          check-latest: true
 
       - name: Verify modules and formatting
         run: |
@@ -41,11 +45,25 @@ jobs:
           GOOS=windows GOARCH=amd64 go build -mod=readonly -o /dev/null .
           GOOS=windows GOARCH=arm64 go build -mod=readonly -o /dev/null .
 
+  govulncheck:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Run govulncheck
+        uses: golang/govulncheck-action@032d45514ae346b1db93c04b0c90b841c370344f # v1.1.0
+        with:
+          go-version-input: "stable"
+          check-latest: true
+          repo-checkout: false
+          go-package: "./..."
+
   action-smoke:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Smoke test GitHub Action (mitigated fixture, expect exit 0)
         id: mitigated
@@ -81,3 +99,20 @@ jobs:
           test "${{ steps.exposed.outputs.findings-total }}" = "1"
           test "${{ steps.exposed.outputs.critical-count }}" = "1"
           test -s /tmp/terratrack-exposed.json
+
+      - name: Smoke test GitHub Action (exposed fixture, SARIF output)
+        id: exposed-sarif
+        uses: ./
+        with:
+          command: scan
+          plan: testdata/fixtures/fresh-plan-unknowns/plan.json
+          fail-on: none
+          format: sarif
+          no-timestamp: "true"
+          report-file: /tmp/terratrack-exposed.sarif
+
+      - name: Verify exposed SARIF Action outputs
+        run: |
+          test "${{ steps.exposed-sarif.outputs.exit-code }}" = "0"
+          test -s /tmp/terratrack-exposed.sarif
+          jq -e '.version == "2.1.0" and (.runs[0].results | length) == 1' /tmp/terratrack-exposed.sarif

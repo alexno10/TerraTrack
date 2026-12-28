@@ -35,6 +35,14 @@ inputs:
     description: "Optional comma- or newline-separated VPC IDs to scope live AWS inspection."
     required: false
     default: ""
+  config:
+    description: "Optional path to a .terratrack.yaml configuration file (--config)."
+    required: false
+    default: ""
+  no-config:
+    description: "Disable automatic .terratrack.yaml discovery (true/false)."
+    required: false
+    default: "false"
   runtime-evidence:
     description: "Optional path to normalized VPC Flow Logs JSON (v1) for offline runtime correlation."
     required: false
@@ -43,8 +51,32 @@ inputs:
     description: "Optional CloudWatch Logs group name for VPC Flow Logs Insights queries (requires live: true)."
     required: false
     default: ""
+  runtime-s3-bucket:
+    description: "Optional S3 bucket name or s3://bucket/prefix URI for VPC Flow Logs (requires live: true)."
+    required: false
+    default: ""
+  runtime-s3-prefix:
+    description: "Optional S3 key prefix for VPC Flow Logs objects (--runtime-s3-prefix)."
+    required: false
+    default: ""
+  runtime-athena-database:
+    description: "Optional Amazon Athena database name for VPC Flow Logs queries (requires live: true)."
+    required: false
+    default: ""
+  runtime-athena-table:
+    description: "Optional Amazon Athena table name for VPC Flow Logs queries (--runtime-athena-table)."
+    required: false
+    default: ""
+  runtime-athena-output:
+    description: "Optional S3 output URI (s3://...) for Amazon Athena query results (--runtime-athena-output)."
+    required: false
+    default: ""
+  runtime-athena-workgroup:
+    description: "Optional Amazon Athena workgroup name (--runtime-athena-workgroup)."
+    required: false
+    default: ""
   runtime-window:
-    description: "Lookback window for CloudWatch Flow Log queries (e.g., 24h, 7d, 14d)."
+    description: "Lookback window for live VPC Flow Log queries (e.g., 24h, 7d, 14d)."
     required: false
     default: "7d"
   runtime-min-window:
@@ -52,7 +84,7 @@ inputs:
     required: false
     default: "7d"
   runtime-cw-timeout:
-    description: "Maximum wait time for CloudWatch Logs Insights query completion."
+    description: "Maximum wait time for live VPC Flow Log query completion."
     required: false
     default: "60s"
   fail-on:
@@ -60,15 +92,19 @@ inputs:
     required: false
     default: "medium"
   output:
-    description: "Output format: text or json."
+    description: "Output format: text, json, or sarif."
     required: false
     default: "text"
+  format:
+    description: "Alias for output format: text, json, or sarif."
+    required: false
+    default: ""
   compact:
     description: "Use compact single-line-per-finding terminal output (true/false)."
     required: false
     default: "false"
   no-timestamp:
-    description: "Omit timestamp from JSON output for deterministic diffs (true/false)."
+    description: "Omit timestamp from JSON or SARIF output for deterministic diffs (true/false)."
     required: false
     default: "false"
   report-file:
@@ -82,7 +118,7 @@ inputs:
   go-version:
     description: "Go toolchain version used to build TerraTrack from the action repository."
     required: false
-    default: "1.24"
+    default: "stable"
 
 outputs:
   exit-code:
@@ -92,20 +128,20 @@ outputs:
     description: "Path to the saved report file (empty when report-file is unset)."
     value: ${{ steps.run.outputs.report-path }}
   findings-total:
-    description: "Total number of findings (populated when output is json and a report was produced)."
+    description: "Total number of findings (populated when JSON output is selected and a report was produced)."
     value: ${{ steps.run.outputs.findings-total }}
   critical-count:
-    description: "Number of critical findings (populated when output is json and a report was produced)."
+    description: "Number of critical findings (populated when JSON output is selected and a report was produced)."
     value: ${{ steps.run.outputs.critical-count }}
   high-count:
-    description: "Number of high findings (populated when output is json and a report was produced)."
+    description: "Number of high findings (populated when JSON output is selected and a report was produced)."
     value: ${{ steps.run.outputs.high-count }}
 
 runs:
   using: "composite"
   steps:
     - name: Set up Go
-      uses: actions/setup-go@v5
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ inputs.go-version }}
         cache: false
@@ -129,13 +165,22 @@ runs:
         INPUT_REGION: ${{ inputs.region }}
         INPUT_PROFILE: ${{ inputs.profile }}
         INPUT_VPC_ID: ${{ inputs.vpc-id }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_NO_CONFIG: ${{ inputs.no-config }}
         INPUT_RUNTIME_EVIDENCE: ${{ inputs.runtime-evidence }}
         INPUT_RUNTIME_CW_LOG_GROUP: ${{ inputs.runtime-cw-log-group }}
+        INPUT_RUNTIME_S3_BUCKET: ${{ inputs.runtime-s3-bucket }}
+        INPUT_RUNTIME_S3_PREFIX: ${{ inputs.runtime-s3-prefix }}
+        INPUT_RUNTIME_ATHENA_DATABASE: ${{ inputs.runtime-athena-database }}
+        INPUT_RUNTIME_ATHENA_TABLE: ${{ inputs.runtime-athena-table }}
+        INPUT_RUNTIME_ATHENA_OUTPUT: ${{ inputs.runtime-athena-output }}
+        INPUT_RUNTIME_ATHENA_WORKGROUP: ${{ inputs.runtime-athena-workgroup }}
         INPUT_RUNTIME_WINDOW: ${{ inputs.runtime-window }}
         INPUT_RUNTIME_MIN_WINDOW: ${{ inputs.runtime-min-window }}
         INPUT_RUNTIME_CW_TIMEOUT: ${{ inputs.runtime-cw-timeout }}
         INPUT_FAIL_ON: ${{ inputs.fail-on }}
         INPUT_OUTPUT: ${{ inputs.output }}
+        INPUT_FORMAT: ${{ inputs.format }}
         INPUT_COMPACT: ${{ inputs.compact }}
         INPUT_NO_TIMESTAMP: ${{ inputs.no-timestamp }}
         INPUT_REPORT_FILE: ${{ inputs.report-file }}
@@ -145,14 +190,26 @@ runs:
         bin="${RUNNER_TEMP}/terratrack-bin/terratrack"
         args=()
 
+        eff_format="${INPUT_OUTPUT}"
+        if [ -n "${INPUT_FORMAT}" ]; then
+          eff_format="${INPUT_FORMAT}"
+        fi
+        eff_format_lower="$(printf '%s' "${eff_format}" | tr '[:upper:]' '[:lower:]')"
+
         case "${INPUT_COMMAND}" in
           scan)
             args+=("scan")
             if [ -n "${INPUT_PLAN}" ]; then
               args+=("${INPUT_PLAN}")
             fi
-            args+=("--fail-on" "${INPUT_FAIL_ON}")
-            args+=("--output" "${INPUT_OUTPUT}")
+            if [ -n "${INPUT_CONFIG}" ]; then args+=("--config" "${INPUT_CONFIG}"); fi
+            if [ "${INPUT_NO_CONFIG}" = "true" ]; then args+=("--no-config"); fi
+            if [ -n "${INPUT_FAIL_ON}" ]; then args+=("--fail-on" "${INPUT_FAIL_ON}"); fi
+            if [ -n "${INPUT_FORMAT}" ]; then
+              args+=("--format" "${INPUT_FORMAT}")
+            else
+              args+=("--output" "${INPUT_OUTPUT}")
+            fi
             args+=("--no-color")
             if [ "${INPUT_COMPACT}" = "true" ]; then args+=("--compact"); fi
             if [ "${INPUT_NO_TIMESTAMP}" = "true" ]; then args+=("--no-timestamp"); fi
@@ -173,13 +230,25 @@ runs:
                 if [ -n "${vpc}" ]; then args+=("--vpc-id" "${vpc}"); fi
               done < <(printf '%s\n' "${INPUT_VPC_ID}" | tr ',' '\n')
             fi
+            if [ -n "${INPUT_CONFIG}" ]; then args+=("--config" "${INPUT_CONFIG}"); fi
+            if [ "${INPUT_NO_CONFIG}" = "true" ]; then args+=("--no-config"); fi
             if [ -n "${INPUT_RUNTIME_EVIDENCE}" ]; then args+=("--runtime-evidence" "${INPUT_RUNTIME_EVIDENCE}"); fi
             if [ -n "${INPUT_RUNTIME_CW_LOG_GROUP}" ]; then args+=("--runtime-cw-log-group" "${INPUT_RUNTIME_CW_LOG_GROUP}"); fi
+            if [ -n "${INPUT_RUNTIME_S3_BUCKET}" ]; then args+=("--runtime-s3-bucket" "${INPUT_RUNTIME_S3_BUCKET}"); fi
+            if [ -n "${INPUT_RUNTIME_S3_PREFIX}" ]; then args+=("--runtime-s3-prefix" "${INPUT_RUNTIME_S3_PREFIX}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_DATABASE}" ]; then args+=("--runtime-athena-database" "${INPUT_RUNTIME_ATHENA_DATABASE}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_TABLE}" ]; then args+=("--runtime-athena-table" "${INPUT_RUNTIME_ATHENA_TABLE}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_OUTPUT}" ]; then args+=("--runtime-athena-output" "${INPUT_RUNTIME_ATHENA_OUTPUT}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_WORKGROUP}" ]; then args+=("--runtime-athena-workgroup" "${INPUT_RUNTIME_ATHENA_WORKGROUP}"); fi
             args+=("--runtime-window" "${INPUT_RUNTIME_WINDOW}")
             args+=("--runtime-min-window" "${INPUT_RUNTIME_MIN_WINDOW}")
             args+=("--runtime-cw-timeout" "${INPUT_RUNTIME_CW_TIMEOUT}")
-            args+=("--fail-on" "${INPUT_FAIL_ON}")
-            args+=("--output" "${INPUT_OUTPUT}")
+            if [ -n "${INPUT_FAIL_ON}" ]; then args+=("--fail-on" "${INPUT_FAIL_ON}"); fi
+            if [ -n "${INPUT_FORMAT}" ]; then
+              args+=("--format" "${INPUT_FORMAT}")
+            else
+              args+=("--output" "${INPUT_OUTPUT}")
+            fi
             args+=("--no-color")
             if [ "${INPUT_COMPACT}" = "true" ]; then args+=("--compact"); fi
             if [ "${INPUT_NO_TIMESTAMP}" = "true" ]; then args+=("--no-timestamp"); fi
@@ -198,13 +267,25 @@ runs:
                 if [ -n "${vpc}" ]; then args+=("--vpc-id" "${vpc}"); fi
               done < <(printf '%s\n' "${INPUT_VPC_ID}" | tr ',' '\n')
             fi
+            if [ -n "${INPUT_CONFIG}" ]; then args+=("--config" "${INPUT_CONFIG}"); fi
+            if [ "${INPUT_NO_CONFIG}" = "true" ]; then args+=("--no-config"); fi
             if [ -n "${INPUT_RUNTIME_EVIDENCE}" ]; then args+=("--runtime-evidence" "${INPUT_RUNTIME_EVIDENCE}"); fi
             if [ -n "${INPUT_RUNTIME_CW_LOG_GROUP}" ]; then args+=("--runtime-cw-log-group" "${INPUT_RUNTIME_CW_LOG_GROUP}"); fi
+            if [ -n "${INPUT_RUNTIME_S3_BUCKET}" ]; then args+=("--runtime-s3-bucket" "${INPUT_RUNTIME_S3_BUCKET}"); fi
+            if [ -n "${INPUT_RUNTIME_S3_PREFIX}" ]; then args+=("--runtime-s3-prefix" "${INPUT_RUNTIME_S3_PREFIX}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_DATABASE}" ]; then args+=("--runtime-athena-database" "${INPUT_RUNTIME_ATHENA_DATABASE}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_TABLE}" ]; then args+=("--runtime-athena-table" "${INPUT_RUNTIME_ATHENA_TABLE}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_OUTPUT}" ]; then args+=("--runtime-athena-output" "${INPUT_RUNTIME_ATHENA_OUTPUT}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_WORKGROUP}" ]; then args+=("--runtime-athena-workgroup" "${INPUT_RUNTIME_ATHENA_WORKGROUP}"); fi
             args+=("--runtime-window" "${INPUT_RUNTIME_WINDOW}")
             args+=("--runtime-min-window" "${INPUT_RUNTIME_MIN_WINDOW}")
             args+=("--runtime-cw-timeout" "${INPUT_RUNTIME_CW_TIMEOUT}")
-            args+=("--fail-on" "${INPUT_FAIL_ON}")
-            args+=("--output" "${INPUT_OUTPUT}")
+            if [ -n "${INPUT_FAIL_ON}" ]; then args+=("--fail-on" "${INPUT_FAIL_ON}"); fi
+            if [ -n "${INPUT_FORMAT}" ]; then
+              args+=("--format" "${INPUT_FORMAT}")
+            else
+              args+=("--output" "${INPUT_OUTPUT}")
+            fi
             args+=("--no-color")
             if [ "${INPUT_COMPACT}" = "true" ]; then args+=("--compact"); fi
             if [ "${INPUT_NO_TIMESTAMP}" = "true" ]; then args+=("--no-timestamp"); fi
@@ -214,6 +295,10 @@ runs:
             if [ -n "${INPUT_REGION}" ]; then args+=("--region" "${INPUT_REGION}"); fi
             if [ -n "${INPUT_PROFILE}" ]; then args+=("--profile" "${INPUT_PROFILE}"); fi
             if [ -n "${INPUT_RUNTIME_CW_LOG_GROUP}" ]; then args+=("--runtime-cw-log-group" "${INPUT_RUNTIME_CW_LOG_GROUP}"); fi
+            if [ -n "${INPUT_RUNTIME_S3_BUCKET}" ]; then args+=("--runtime-s3-bucket" "${INPUT_RUNTIME_S3_BUCKET}"); fi
+            if [ -n "${INPUT_RUNTIME_S3_PREFIX}" ]; then args+=("--runtime-s3-prefix" "${INPUT_RUNTIME_S3_PREFIX}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_DATABASE}" ]; then args+=("--runtime-athena-database" "${INPUT_RUNTIME_ATHENA_DATABASE}"); fi
+            if [ -n "${INPUT_RUNTIME_ATHENA_WORKGROUP}" ]; then args+=("--runtime-athena-workgroup" "${INPUT_RUNTIME_ATHENA_WORKGROUP}"); fi
             args+=("--output" "${INPUT_OUTPUT}")
             args+=("--no-color")
             ;;
@@ -240,7 +325,7 @@ runs:
         findings_total=""
         critical_count=""
         high_count=""
-        if [ "${INPUT_OUTPUT}" = "json" ] && [ "${INPUT_COMMAND}" != "doctor" ] && [ -s "${tmp_out}" ] && command -v jq >/dev/null 2>&1; then
+        if [ "${eff_format_lower}" = "json" ] && [ "${INPUT_COMMAND}" != "doctor" ] && [ -s "${tmp_out}" ] && command -v jq >/dev/null 2>&1; then
           if jq -e '.summary' "${tmp_out}" >/dev/null 2>&1; then
             findings_total="$(jq -r '.summary.findings_total // 0' "${tmp_out}")"
             critical_count="$(jq -r '.summary.by_severity.critical // 0' "${tmp_out}")"

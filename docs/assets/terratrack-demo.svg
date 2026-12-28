@@ -17,7 +17,7 @@
   <text x="28" y="126" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14.5" font-weight="600">    --runtime-evidence testdata/fixtures/exposed-rds/runtime-evidence.json --no-color</text>
 
   <!-- Report header & summary -->
-  <text x="28" y="164" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">terratrack 0.1.0 (schema v1)</text>
+  <text x="28" y="164" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="16" font-weight="700">terratrack 0.2.0 (schema v1)</text>
   <text x="28" y="188" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">Mode: compare   |   runtime_evidence: enabled source=file window_hours=336</text>
   <text x="28" y="212" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="14">Summary: findings_total=1  critical=1  confirmed=1  checks: completed=6 skipped=2 failed=0</text>
 

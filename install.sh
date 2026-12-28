@@ -13,7 +13,7 @@ REF="${TERRATRACK_REF:-main}"
 INSTALL_DIR="${INSTALL_DIR:-/usr/bin}"
 
 if ! command -v go >/dev/null 2>&1; then
-    echo "TerraTrack installer: Go 1.24 or later is required to build TerraTrack." >&2
+    echo "TerraTrack installer: Go 1.25 or later is required to build TerraTrack." >&2
     echo "Install Go from https://go.dev/dl/ and rerun this script." >&2
     exit 1
 fi

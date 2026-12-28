@@ -33,12 +33,12 @@
   <rect x="44" y="292" width="286" height="74" rx="10" fill="#151C24" stroke="#2D3B4B" stroke-width="1.3"/>
   <text x="62" y="318" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Live Cloud State</text>
   <text x="62" y="338" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">--live (read-only AWS SDK v2)</text>
-  <text x="62" y="355" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">EC2, RDS, EIP, FlowLogs, STS</text>
+  <text x="62" y="355" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">EC2, RDS, ELBv2, ECS, EKS, NACL</text>
 
   <rect x="44" y="382" width="286" height="74" rx="10" fill="#151C24" stroke="#2D3B4B" stroke-width="1.3"/>
   <text x="62" y="408" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700">Runtime Evidence</text>
-  <text x="62" y="428" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">--runtime-evidence / CW Insights</text>
-  <text x="62" y="445" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">VPC Flow Logs v2 &amp; v5 fields</text>
+  <text x="62" y="428" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">JSON / CW / S3 / Athena</text>
+  <text x="62" y="445" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">Flow Logs v2 &amp; v5 (GZIP/Parquet)</text>
 
   <!-- Connectors Col 1 -> Col 2 -->
   <path d="M330 149H368V284H402" fill="none" stroke="#475569" stroke-width="1.6"/>
@@ -52,9 +52,9 @@
 
   <rect x="414" y="112" width="372" height="148" rx="10" fill="#151C24" stroke="#34D399" stroke-width="1.4"/>
   <text x="434" y="142" fill="#34D399" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">CANONICAL IR &amp; TOPOLOGY GRAPH</text>
-  <text x="434" y="168" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="13">IGW -&gt; Route -&gt; Subnet -&gt; SG -&gt; EC2/RDS</text>
-  <text x="434" y="194" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">- Main route table fallback; blackhole &amp; eigw excluded</text>
-  <text x="434" y="216" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">- Canonical SG rule flattening across all 3 TF forms</text>
+  <text x="434" y="168" fill="#F1F5F9" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">IGW -&gt; Route -&gt; NACL -&gt; LB -&gt; SG -&gt; Workload</text>
+  <text x="434" y="194" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">- NACL rule ordering &amp; Managed Prefix List expansion</text>
+  <text x="434" y="216" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">- ALB/NLB -&gt; Target Group -&gt; EC2 / ECS / EKS paths</text>
   <text x="434" y="238" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13.5">- 3-step RDS-to-ENI disambiguation &amp; account guard</text>
 
   <line x1="600" y1="260" x2="600" y2="292" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -64,7 +64,7 @@
   <text x="434" y="358" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">TT-NET-001..004    Exposure &amp; Flow Logs</text>
   <text x="434" y="380" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">TT-DRIFT-001..003  Unapplied / ClickOps Drift</text>
   <text x="434" y="402" fill="#CBD5E1" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">TT-OBS-001         VPC Flow Log Coverage</text>
-  <text x="434" y="432" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">Supersedes dedupe, cross-linking, partial-error downgrade</text>
+  <text x="434" y="432" fill="#94A3B8" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="13">.terratrack.yaml policy, suppressions &amp; dedupe</text>
 
   <!-- Connector Col 2 -> Col 3 -->
   <line x1="786" y1="378" x2="846" y2="378" stroke="#34D399" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -74,7 +74,7 @@
 
   <rect x="858" y="112" width="298" height="344" rx="10" fill="#151C24" stroke="#2D3B4B" stroke-width="1.3"/>
   <text x="878" y="142" fill="#F1F5F9" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="17" font-weight="700">Deterministic Report</text>
-  <text x="878" y="164" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">stdout: text | compact | JSON v1</text>
+  <text x="878" y="164" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5">stdout: text | JSON v1 | SARIF 2.1</text>
   <text x="878" y="182" fill="#94A3B8" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12">stderr: warnings &amp; errors only</text>
 
   <line x1="878" y1="202" x2="1136" y2="202" stroke="#26313E" stroke-width="1"/>
@@ -97,5 +97,5 @@
   <text x="44" y="532" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">terratrack scan imports zero AWS SDK packages and never touches the network.</text>
 
   <text x="640" y="510" fill="#F59E0B" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700">EXPLICIT MODELING BOUNDS</text>
-  <text x="640" y="532" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">Network ACLs are not evaluated in v0.1.0; only TT-NET-003 proves packet delivery.</text>
+  <text x="640" y="532" fill="#CBD5E1" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14">Single account/region per run; TT-NET-003 proves packet delivery.</text>
 </svg>

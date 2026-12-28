@@ -1,0 +1,66 @@
+version: 2
+
+project_name: terratrack
+
+before:
+  hooks:
+    - go mod verify
+
+builds:
+  - id: terratrack
+    main: .
+    binary: terratrack
+    env:
+      - CGO_ENABLED=0
+    flags:
+      - -mod=readonly
+      - -trimpath
+    ldflags:
+      - -s -w -X github.com/alexno10/TerraTrack/internal/cli.DefaultVersion={{.Version}} -X github.com/alexno10/TerraTrack/internal/cli.BuildCommit={{.Commit}} -X github.com/alexno10/TerraTrack/internal/cli.BuildDate={{.Date}}
+    goos:
+      - linux
+      - darwin
+      - windows
+    goarch:
+      - amd64
+      - arm64
+
+archives:
+  - id: default
+    formats:
+      - tar.gz
+    format_overrides:
+      - goos: windows
+        formats:
+          - zip
+    name_template: "{{ .ProjectName }}_{{ .Version }}_{{ .Os }}_{{ .Arch }}"
+    files:
+      - LICENSE
+      - README.md
+
+checksum:
+  name_template: "checksums.txt"
+  algorithm: sha256
+
+signs:
+  - cmd: cosign
+    signature: "${artifact}.sigstore.json"
+    args:
+      - "sign-blob"
+      - "--bundle=${signature}"
+      - "${artifact}"
+      - "--yes"
+    artifacts: checksum
+
+changelog:
+  sort: asc
+  filters:
+    exclude:
+      - "^docs:"
+      - "^test:"
+      - "^chore:"
+
+release:
+  github:
+    owner: alexno10
+    name: TerraTrack

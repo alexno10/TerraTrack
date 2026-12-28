@@ -6,7 +6,7 @@ TerraTrack focuses on evidence-graded AWS Terraform network exposure, drift, and
 
 ## Local setup
 
-You need Go `1.24` or later and Git.
+You need Go `1.25` or later and Git.
 
 ```bash
 git clone https://github.com/alexno10/TerraTrack.git
