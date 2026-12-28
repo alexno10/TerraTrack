@@ -6,14 +6,16 @@ import (
 )
 
 type Report struct {
-	SchemaVersion string        `json:"schema_version"`
-	Tool          ToolInfo      `json:"tool"`
-	Timestamp     string        `json:"timestamp,omitempty"`
-	Mode          string        `json:"mode"`
-	Inputs        InputsMeta    `json:"inputs"`
-	Summary       Summary       `json:"summary"`
-	Checks        []CheckResult `json:"checks"`
-	Findings      []Finding     `json:"findings"`
+	SchemaVersion      string              `json:"schema_version"`
+	Tool               ToolInfo            `json:"tool"`
+	Timestamp          string              `json:"timestamp,omitempty"`
+	Mode               string              `json:"mode"`
+	Inputs             InputsMeta          `json:"inputs"`
+	Summary            Summary             `json:"summary"`
+	Checks             []CheckResult       `json:"checks"`
+	Findings           []Finding           `json:"findings"`
+	SuppressedFindings []SuppressedFinding `json:"suppressed_findings,omitempty"`
+	Warnings           []string            `json:"warnings,omitempty"`
 }
 
 type ToolInfo struct {
@@ -25,6 +27,7 @@ type InputsMeta struct {
 	Plan            string      `json:"plan,omitempty"`
 	State           string      `json:"state,omitempty"`
 	StateSource     string      `json:"state_source,omitempty"`
+	Config          string      `json:"config,omitempty"`
 	LiveAWS         LiveAWSMeta `json:"live_aws"`
 	RuntimeEvidence RuntimeMeta `json:"runtime_evidence"`
 }
@@ -42,10 +45,11 @@ type RuntimeMeta struct {
 }
 
 type Summary struct {
-	FindingsTotal  int                 `json:"findings_total"`
-	BySeverity     SeveritySummary     `json:"by_severity"`
-	ByVerification VerificationSummary `json:"by_verification"`
-	Checks         CheckSummary        `json:"checks"`
+	FindingsTotal   int                 `json:"findings_total"`
+	SuppressedTotal int                 `json:"suppressed_total,omitempty"`
+	BySeverity      SeveritySummary     `json:"by_severity"`
+	ByVerification  VerificationSummary `json:"by_verification"`
+	Checks          CheckSummary        `json:"checks"`
 }
 
 type SeveritySummary struct {
@@ -108,6 +112,15 @@ type Finding struct {
 	MatchPort        int    `json:"-"`
 }
 
+// SuppressedFinding records a finding matched by an active .terratrack.yaml suppression entry.
+type SuppressedFinding struct {
+	Finding Finding `json:"finding"`
+	RuleID  string  `json:"rule_id"`
+	Pattern string  `json:"pattern"`
+	Reason  string  `json:"reason"`
+	Expires string  `json:"expires"`
+}
+
 // SortDeterministic canonicalizes slice initialization and ordering for byte-identical JSON output.
 func (r *Report) SortDeterministic() {
 	if r == nil {
@@ -131,23 +144,47 @@ func (r *Report) SortDeterministic() {
 			slices.Sort(r.Findings[i].RelatedFindings)
 		}
 	}
+	for i := range r.SuppressedFindings {
+		if r.SuppressedFindings[i].Finding.Supersedes == nil {
+			r.SuppressedFindings[i].Finding.Supersedes = []string{}
+		} else {
+			slices.Sort(r.SuppressedFindings[i].Finding.Supersedes)
+		}
+		if r.SuppressedFindings[i].Finding.RelatedFindings == nil {
+			r.SuppressedFindings[i].Finding.RelatedFindings = []string{}
+		} else {
+			slices.Sort(r.SuppressedFindings[i].Finding.RelatedFindings)
+		}
+	}
 
 	slices.SortFunc(r.Checks, func(a, b CheckResult) int {
 		return cmp.Compare(a.ID, b.ID)
 	})
 
-	slices.SortFunc(r.Findings, func(a, b Finding) int {
-		if c := cmp.Compare(b.Severity.Rank(), a.Severity.Rank()); c != 0 {
+	slices.SortFunc(r.Findings, compareFindings)
+	slices.SortFunc(r.SuppressedFindings, func(a, b SuppressedFinding) int {
+		if c := compareFindings(a.Finding, b.Finding); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(a.ID, b.ID); c != 0 {
+		if c := cmp.Compare(a.RuleID, b.RuleID); c != 0 {
 			return c
 		}
-		if c := cmp.Compare(findingResourceSortKey(a.Resource), findingResourceSortKey(b.Resource)); c != 0 {
-			return c
-		}
-		return cmp.Compare(a.Title, b.Title)
+		return cmp.Compare(a.Pattern, b.Pattern)
 	})
+	slices.Sort(r.Warnings)
+}
+
+func compareFindings(a, b Finding) int {
+	if c := cmp.Compare(b.Severity.Rank(), a.Severity.Rank()); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(a.ID, b.ID); c != 0 {
+		return c
+	}
+	if c := cmp.Compare(findingResourceSortKey(a.Resource), findingResourceSortKey(b.Resource)); c != 0 {
+		return c
+	}
+	return cmp.Compare(a.Title, b.Title)
 }
 
 func findingResourceSortKey(ref ResourceRef) string {

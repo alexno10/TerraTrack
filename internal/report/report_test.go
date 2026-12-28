@@ -373,3 +373,82 @@ func TestNilGuards(t *testing.T) {
 		t.Fatal("expected error for nil doctor result in WriteDoctorText")
 	}
 }
+
+func TestWriteJSONAndTextWithSuppressionsConfigAndWarnings(t *testing.T) {
+	repA := sampleReportWithSuppressions(false)
+	repB := sampleReportWithSuppressions(true)
+
+	var jsonA, jsonB bytes.Buffer
+	if err := report.WriteJSON(&jsonA, repA, true); err != nil {
+		t.Fatalf("WriteJSON(repA): %v", err)
+	}
+	if err := report.WriteJSON(&jsonB, repB, true); err != nil {
+		t.Fatalf("WriteJSON(repB): %v", err)
+	}
+	if !bytes.Equal(jsonA.Bytes(), jsonB.Bytes()) {
+		t.Fatalf("expected byte-identical JSON with suppressions and warnings:\n--- A ---\n%s\n--- B ---\n%s", jsonA.String(), jsonB.String())
+	}
+
+	// Verify caller SuppressedFindings and Warnings were not mutated.
+	if repA.SuppressedFindings[0].RuleID != "TT-NET-002" {
+		t.Fatalf("expected caller SuppressedFindings order untouched, got %+v", repA.SuppressedFindings[0])
+	}
+	if repA.SuppressedFindings[0].Finding.RelatedFindings[0] != "TT-DRIFT-002" {
+		t.Fatalf("expected caller SuppressedFindings nested RelatedFindings untouched, got %v", repA.SuppressedFindings[0].Finding.RelatedFindings)
+	}
+	if !strings.Contains(repA.Warnings[0], "TT-NET-001") {
+		t.Fatalf("expected caller Warnings order untouched, got %v", repA.Warnings)
+	}
+
+	var textBuf bytes.Buffer
+	if err := report.WriteText(&textBuf, repA, report.TextOptions{NoColor: true}); err != nil {
+		t.Fatalf("WriteText: %v", err)
+	}
+	text := textBuf.String()
+	for _, want := range []string{
+		"  config: .terratrack.yaml",
+		"  suppressed_total: 2",
+		"Suppressed Findings:",
+		"[SUPPRESSED] TT-NET-002 aws_security_group.internal (expires 2027-01-31): Accepted private-subnet defense-in-depth exception",
+		"[SUPPRESSED] TT-OBS-001 vpc-012345 (expires 2026-12-31): Legacy sandbox VPC",
+		"Warnings:",
+		"expired suppression for TT-NET-001 on aws_db_instance.old (expired 2026-01-01): legacy",
+	} {
+		if !strings.Contains(text, want) {
+			t.Fatalf("expected text output to contain %q, got:\n%s", want, text)
+		}
+	}
+
+	// Ensure Suppressed Findings and Warnings still print when 0 active findings remain.
+	allSuppressed := sampleReportWithSuppressions(false)
+	allSuppressed.Findings = nil
+	allSuppressed.Summary.FindingsTotal = 0
+	var zeroActiveBuf bytes.Buffer
+	if err := report.WriteText(&zeroActiveBuf, allSuppressed, report.TextOptions{NoColor: true}); err != nil {
+		t.Fatalf("WriteText(all suppressed): %v", err)
+	}
+	zeroText := zeroActiveBuf.String()
+	for _, want := range []string{
+		"Findings:\n  (none)\n",
+		"Suppressed Findings:",
+		"[SUPPRESSED] TT-NET-002",
+		"Warnings:",
+	} {
+		if !strings.Contains(zeroText, want) {
+			t.Fatalf("expected zero-active text output to contain %q, got:\n%s", want, zeroText)
+		}
+	}
+
+	// Ensure baseline report without Config/Suppressions/Warnings omits new sections.
+	base := sampleReport(false)
+	var baseBuf bytes.Buffer
+	if err := report.WriteText(&baseBuf, base, report.TextOptions{NoColor: true}); err != nil {
+		t.Fatalf("WriteText(base): %v", err)
+	}
+	baseText := baseBuf.String()
+	for _, forbidden := range []string{"  config:", "suppressed_total:", "Suppressed Findings:", "Warnings:"} {
+		if strings.Contains(baseText, forbidden) {
+			t.Fatalf("expected baseline text output not to contain %q, got:\n%s", forbidden, baseText)
+		}
+	}
+}

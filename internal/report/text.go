@@ -143,6 +143,9 @@ func writeFullText(b *strings.Builder, rep *model.Report, st styler) {
 	} else if rep.Inputs.StateSource != "" {
 		fmt.Fprintf(b, "  state_source: %s\n", rep.Inputs.StateSource)
 	}
+	if rep.Inputs.Config != "" {
+		fmt.Fprintf(b, "  config: %s\n", rep.Inputs.Config)
+	}
 	if rep.Inputs.LiveAWS.Enabled {
 		fmt.Fprintf(b, "  live_aws: enabled")
 		if rep.Inputs.LiveAWS.Region != "" {
@@ -170,6 +173,9 @@ func writeFullText(b *strings.Builder, rep *model.Report, st styler) {
 
 	b.WriteString("\nSummary:\n")
 	fmt.Fprintf(b, "  findings_total: %d\n", rep.Summary.FindingsTotal)
+	if rep.Summary.SuppressedTotal > 0 {
+		fmt.Fprintf(b, "  suppressed_total: %d\n", rep.Summary.SuppressedTotal)
+	}
 	fmt.Fprintf(b, "  by_severity: critical=%d high=%d medium=%d low=%d info=%d\n",
 		rep.Summary.BySeverity.Critical,
 		rep.Summary.BySeverity.High,
@@ -203,41 +209,68 @@ func writeFullText(b *strings.Builder, rep *model.Report, st styler) {
 	b.WriteString("\nFindings:\n")
 	if len(rep.Findings) == 0 {
 		b.WriteString("  (none)\n")
-		return
+	} else {
+		for i, f := range rep.Findings {
+			if i > 0 {
+				b.WriteByte('\n')
+			}
+			fmt.Fprintf(b, "  [%s] %s [%s] %s\n",
+				st.severity(f.Severity),
+				f.ID,
+				string(f.VerificationStatus),
+				f.Title)
+			fmt.Fprintf(b, "    resource: %s\n", fullResourceLabel(f.Resource))
+			if len(f.Supersedes) > 0 {
+				fmt.Fprintf(b, "    supersedes: %s\n", strings.Join(f.Supersedes, ", "))
+			}
+			if len(f.RelatedFindings) > 0 {
+				fmt.Fprintf(b, "    related_findings: %s\n", strings.Join(f.RelatedFindings, ", "))
+			}
+			if hasEvidence(f.Evidence) {
+				b.WriteString("    evidence:\n")
+				if f.Evidence.Declared != "" {
+					writeIndentedField(b, "      ", "declared", f.Evidence.Declared)
+				}
+				if f.Evidence.State != "" {
+					writeIndentedField(b, "      ", "state", f.Evidence.State)
+				}
+				if f.Evidence.Live != "" {
+					writeIndentedField(b, "      ", "live", f.Evidence.Live)
+				}
+				if f.Evidence.Runtime != "" {
+					writeIndentedField(b, "      ", "runtime", f.Evidence.Runtime)
+				}
+			}
+			if f.Remediation != "" {
+				writeIndentedField(b, "    ", "remediation", f.Remediation)
+			}
+		}
 	}
-	for i, f := range rep.Findings {
-		if i > 0 {
-			b.WriteByte('\n')
-		}
-		fmt.Fprintf(b, "  [%s] %s [%s] %s\n",
-			st.severity(f.Severity),
-			f.ID,
-			string(f.VerificationStatus),
-			f.Title)
-		fmt.Fprintf(b, "    resource: %s\n", fullResourceLabel(f.Resource))
-		if len(f.Supersedes) > 0 {
-			fmt.Fprintf(b, "    supersedes: %s\n", strings.Join(f.Supersedes, ", "))
-		}
-		if len(f.RelatedFindings) > 0 {
-			fmt.Fprintf(b, "    related_findings: %s\n", strings.Join(f.RelatedFindings, ", "))
-		}
-		if hasEvidence(f.Evidence) {
-			b.WriteString("    evidence:\n")
-			if f.Evidence.Declared != "" {
-				writeIndentedField(b, "      ", "declared", f.Evidence.Declared)
-			}
-			if f.Evidence.State != "" {
-				writeIndentedField(b, "      ", "state", f.Evidence.State)
-			}
-			if f.Evidence.Live != "" {
-				writeIndentedField(b, "      ", "live", f.Evidence.Live)
-			}
-			if f.Evidence.Runtime != "" {
-				writeIndentedField(b, "      ", "runtime", f.Evidence.Runtime)
+
+	if rep.Summary.SuppressedTotal > 0 {
+		b.WriteString("\nSuppressed Findings:\n")
+		if len(rep.SuppressedFindings) == 0 {
+			b.WriteString("  (none)\n")
+		} else {
+			for _, sf := range rep.SuppressedFindings {
+				id := sf.Finding.ID
+				if id == "" {
+					id = sf.RuleID
+				}
+				fmt.Fprintf(b, "  [%s] %s %s (expires %s): %s\n",
+					st.wrap("33", "SUPPRESSED"),
+					singleLine(id),
+					singleLine(compactResourceLabel(sf.Finding.Resource)),
+					singleLine(valueOrDash(sf.Expires)),
+					singleLine(sf.Reason))
 			}
 		}
-		if f.Remediation != "" {
-			writeIndentedField(b, "    ", "remediation", f.Remediation)
+	}
+
+	if len(rep.Warnings) > 0 {
+		b.WriteString("\nWarnings:\n")
+		for _, warn := range rep.Warnings {
+			fmt.Fprintf(b, "  [%s] %s\n", st.wrap("33", "WARN"), singleLine(warn))
 		}
 	}
 }

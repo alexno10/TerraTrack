@@ -61,16 +61,30 @@ func cloneReport(rep *model.Report) model.Report {
 	if rep.Findings != nil {
 		out.Findings = make([]model.Finding, len(rep.Findings))
 		for i, f := range rep.Findings {
-			if f.Supersedes != nil {
-				f.Supersedes = slices.Clone(f.Supersedes)
-			}
-			if f.RelatedFindings != nil {
-				f.RelatedFindings = slices.Clone(f.RelatedFindings)
-			}
-			out.Findings[i] = f
+			out.Findings[i] = cloneFinding(f)
 		}
 	}
+	if rep.SuppressedFindings != nil {
+		out.SuppressedFindings = make([]model.SuppressedFinding, len(rep.SuppressedFindings))
+		for i, sf := range rep.SuppressedFindings {
+			sf.Finding = cloneFinding(sf.Finding)
+			out.SuppressedFindings[i] = sf
+		}
+	}
+	if rep.Warnings != nil {
+		out.Warnings = slices.Clone(rep.Warnings)
+	}
 	return out
+}
+
+func cloneFinding(f model.Finding) model.Finding {
+	if f.Supersedes != nil {
+		f.Supersedes = slices.Clone(f.Supersedes)
+	}
+	if f.RelatedFindings != nil {
+		f.RelatedFindings = slices.Clone(f.RelatedFindings)
+	}
+	return f
 }
 
 func cloneDoctorResult(res *model.DoctorResult) model.DoctorResult {

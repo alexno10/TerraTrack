@@ -187,9 +187,49 @@ func TestLayerSnapshotInit(t *testing.T) {
 	snap := model.NewLayerSnapshot(model.LayerDeclared)
 	if snap.Layer != model.LayerDeclared ||
 		snap.VPCs == nil || snap.Subnets == nil || snap.InternetGateways == nil ||
-		snap.RouteTables == nil || snap.EIPs == nil || snap.DBSubnetGroups == nil ||
+		snap.RouteTables == nil || snap.NetworkACLs == nil || snap.ManagedPrefixLists == nil ||
+		snap.LoadBalancers == nil || snap.TargetGroups == nil ||
+		snap.EIPs == nil || snap.DBSubnetGroups == nil ||
 		snap.SecurityGroups == nil || snap.Workloads == nil {
 		t.Fatalf("expected all LayerSnapshot maps initialized: %+v", snap)
+	}
+}
+
+func TestPortPolicyMergeReplaceAndExclude(t *testing.T) {
+	merged, err := model.NewPortPolicy("merge", []int{9092, 22}, []int{8080}, []int{21})
+	if err != nil {
+		t.Fatalf("NewPortPolicy merge: %v", err)
+	}
+	if tier, _ := merged.Classify("tcp", 9092, 9092); tier != model.Tier1 {
+		t.Fatalf("expected 9092 in Tier1, got %v", tier)
+	}
+	if tier, _ := merged.Classify("tcp", 22, 22); tier != model.Tier1 {
+		t.Fatalf("expected promoted 22 in Tier1, got %v", tier)
+	}
+	if tier, _ := merged.Classify("tcp", 8080, 8080); tier != model.Tier2 {
+		t.Fatalf("expected 8080 in Tier2, got %v", tier)
+	}
+	if merged.IsSensitive("tcp", 21) {
+		t.Fatal("expected excluded port 21 not to be sensitive")
+	}
+
+	replaced, err := model.NewPortPolicy("replace", []int{5432}, []int{8443}, nil)
+	if err != nil {
+		t.Fatalf("NewPortPolicy replace: %v", err)
+	}
+	if replaced.IsSensitive("tcp", 22) {
+		t.Fatal("expected built-in port 22 omitted in replace mode")
+	}
+	entries := replaced.CoveredEntries("tcp", 5000, 9000)
+	if len(entries) != 2 || entries[0].Port != 5432 || entries[0].Tier != model.Tier1 || entries[1].Port != 8443 || entries[1].Tier != model.Tier2 {
+		t.Fatalf("unexpected CoveredEntries: %+v", entries)
+	}
+
+	if _, err := model.NewPortPolicy("invalid", nil, nil, nil); err == nil {
+		t.Fatal("expected error for invalid mode")
+	}
+	if _, err := model.NewPortPolicy("merge", []int{70000}, nil, nil); err == nil {
+		t.Fatal("expected error for out-of-range port")
 	}
 }
 
