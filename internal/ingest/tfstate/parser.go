@@ -1,6 +1,7 @@
 package tfstate
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -45,6 +46,7 @@ type rawInstance struct {
 
 type stateInstance struct {
 	address string
+	mode    string
 	resType string
 	attrs   map[string]any
 }
@@ -78,7 +80,7 @@ func Parse(r io.Reader) (*StateBundle, error) {
 
 	var instances []stateInstance
 	for _, res := range raw.Resources {
-		if res.Mode != "" && res.Mode != "managed" {
+		if res.Mode != "" && res.Mode != "managed" && !(res.Mode == "data" && isSupportedDataResource(res.Type)) {
 			continue
 		}
 		for _, inst := range res.Instances {
@@ -87,7 +89,8 @@ func Parse(r io.Reader) (*StateBundle, error) {
 				attrs = make(map[string]any)
 			}
 			instances = append(instances, stateInstance{
-				address: formatAddress(res.Module, res.Type, res.Name, inst.IndexKey),
+				address: formatAddress(res.Module, res.Mode, res.Type, res.Name, inst.IndexKey),
+				mode:    res.Mode,
 				resType: res.Type,
 				attrs:   attrs,
 			})
@@ -101,6 +104,9 @@ func Parse(r io.Reader) (*StateBundle, error) {
 	}
 
 	for _, inst := range instances {
+		if inst.mode == "data" {
+			continue
+		}
 		registerCloudID(bundle, inst)
 		if bundle.AccountID == "" || bundle.Region == "" {
 			acct, reg := findAWSARNMetadata(inst.attrs)
@@ -116,8 +122,15 @@ func Parse(r io.Reader) (*StateBundle, error) {
 	return bundle, nil
 }
 
-func formatAddress(module, resType, name string, indexKey json.RawMessage) string {
+func isSupportedDataResource(resType string) bool {
+	return resType == "aws_ec2_managed_prefix_list" || resType == "aws_prefix_list"
+}
+
+func formatAddress(module, mode, resType, name string, indexKey json.RawMessage) string {
 	addr := resType + "." + name
+	if mode == "data" {
+		addr = "data." + addr
+	}
 	if mod := strings.TrimSpace(module); mod != "" {
 		addr = mod + "." + addr
 	}
@@ -148,10 +161,19 @@ func isCloudIDTrackedType(resType string) bool {
 		"aws_internet_gateway",
 		"aws_egress_only_internet_gateway",
 		"aws_route_table",
+		"aws_network_acl",
+		"aws_default_network_acl",
+		"aws_ec2_managed_prefix_list",
+		"aws_lb",
+		"aws_alb",
+		"aws_lb_target_group",
+		"aws_alb_target_group",
 		"aws_security_group",
 		"aws_eip",
 		"aws_instance",
-		"aws_db_instance":
+		"aws_db_instance",
+		"aws_ecs_service",
+		"aws_eks_cluster":
 		return true
 	default:
 		return false
@@ -159,18 +181,58 @@ func isCloudIDTrackedType(resType string) bool {
 }
 
 func registerCloudID(bundle *StateBundle, inst stateInstance) {
-	if !isCloudIDTrackedType(inst.resType) {
+	if inst.mode == "data" || !isCloudIDTrackedType(inst.resType) {
 		return
 	}
 	id := strVal(inst.attrs, "id")
 	cloudID := id
-	if inst.resType == "aws_db_instance" {
+	switch inst.resType {
+	case "aws_db_instance":
 		identifier := strVal(inst.attrs, "identifier")
 		if identifier != "" {
 			cloudID = identifier
 			if identifier != id {
 				bundle.AddressByCloudID[identifier] = inst.address
 			}
+		}
+	case "aws_default_network_acl":
+		defID := strVal(inst.attrs, "default_network_acl_id")
+		if defID != "" {
+			if cloudID == "" {
+				cloudID = defID
+			}
+			if defID != id {
+				bundle.AddressByCloudID[defID] = inst.address
+			}
+		}
+	case "aws_lb", "aws_alb", "aws_lb_target_group", "aws_alb_target_group":
+		arn := strVal(inst.attrs, "arn")
+		if arn != "" {
+			cloudID = arn
+			if arn != id {
+				bundle.AddressByCloudID[arn] = inst.address
+			}
+		}
+	case "aws_ecs_service":
+		name := strVal(inst.attrs, "name")
+		if cloudID == "" && name != "" {
+			cloudID = name
+		}
+		if name != "" && name != id {
+			if _, exists := bundle.AddressByCloudID[name]; !exists {
+				bundle.AddressByCloudID[name] = inst.address
+			}
+		}
+	case "aws_eks_cluster":
+		name := strVal(inst.attrs, "name")
+		if name != "" {
+			cloudID = name
+			if name != id {
+				bundle.AddressByCloudID[name] = inst.address
+			}
+		}
+		if arn := strVal(inst.attrs, "arn"); arn != "" && arn != id && arn != name {
+			bundle.AddressByCloudID[arn] = inst.address
 		}
 	}
 	if id != "" {
@@ -233,27 +295,46 @@ func findAWSARNMetadata(v any) (accountID, region string) {
 	return accountID, region
 }
 
+type lbListenerRef struct {
+	lb  *model.LoadBalancer
+	idx int
+}
+
 type snapshotBuilder struct {
-	snap          *model.LayerSnapshot
-	keyByAddr     map[string]string
-	sgByKey       map[string]*model.SecurityGroup
-	rtByKey       map[string]*model.RouteTable
-	eipByKey      map[string]*model.EIP
-	eipByPublicIP map[string]*model.EIP
-	subnetByKey   map[string]*model.Subnet
-	dbGroupByKey  map[string]*model.DBSubnetGroup
+	snap             *model.LayerSnapshot
+	keyByAddr        map[string]string
+	sgByKey          map[string]*model.SecurityGroup
+	rtByKey          map[string]*model.RouteTable
+	naclByKey        map[string]*model.NetworkACL
+	defaultNACLToVPC map[string]string
+	plByKey          map[string]*model.ManagedPrefixList
+	lbByKey          map[string]*model.LoadBalancer
+	tgByKey          map[string]*model.TargetGroup
+	listenerByKey    map[string]lbListenerRef
+	eksByKey         map[string]*model.Workload
+	eipByKey         map[string]*model.EIP
+	eipByPublicIP    map[string]*model.EIP
+	subnetByKey      map[string]*model.Subnet
+	dbGroupByKey     map[string]*model.DBSubnetGroup
 }
 
 func buildSnapshot(instances []stateInstance) *model.LayerSnapshot {
 	b := &snapshotBuilder{
-		snap:          model.NewLayerSnapshot(model.LayerState),
-		keyByAddr:     make(map[string]string, len(instances)),
-		sgByKey:       make(map[string]*model.SecurityGroup),
-		rtByKey:       make(map[string]*model.RouteTable),
-		eipByKey:      make(map[string]*model.EIP),
-		eipByPublicIP: make(map[string]*model.EIP),
-		subnetByKey:   make(map[string]*model.Subnet),
-		dbGroupByKey:  make(map[string]*model.DBSubnetGroup),
+		snap:             model.NewLayerSnapshot(model.LayerState),
+		keyByAddr:        make(map[string]string, len(instances)),
+		sgByKey:          make(map[string]*model.SecurityGroup),
+		rtByKey:          make(map[string]*model.RouteTable),
+		naclByKey:        make(map[string]*model.NetworkACL),
+		defaultNACLToVPC: make(map[string]string),
+		plByKey:          make(map[string]*model.ManagedPrefixList),
+		lbByKey:          make(map[string]*model.LoadBalancer),
+		tgByKey:          make(map[string]*model.TargetGroup),
+		listenerByKey:    make(map[string]lbListenerRef),
+		eksByKey:         make(map[string]*model.Workload),
+		eipByKey:         make(map[string]*model.EIP),
+		eipByPublicIP:    make(map[string]*model.EIP),
+		subnetByKey:      make(map[string]*model.Subnet),
+		dbGroupByKey:     make(map[string]*model.DBSubnetGroup),
 	}
 
 	// Register primary entities before linking so resource order in state JSON does not matter.
@@ -269,29 +350,73 @@ func buildSnapshot(instances []stateInstance) *model.LayerSnapshot {
 		b.linkAssociationOrRule(inst)
 	}
 
-	for _, grp := range b.snap.DBSubnetGroups {
-		if grp.VPCKey == "" && len(grp.SubnetKeys) > 0 {
-			if sub := b.subnetByKey[grp.SubnetKeys[0]]; sub != nil {
-				grp.VPCKey = sub.VPCKey
+	for _, k := range sortedMapKeys(b.snap.NetworkACLs) {
+		nacl := b.snap.NetworkACLs[k]
+		if nacl.CloudID != "" {
+			if vpcKey, ok := b.defaultNACLToVPC[nacl.CloudID]; ok {
+				nacl.IsDefault = true
+				if nacl.VPCKey == "" {
+					nacl.VPCKey = vpcKey
+				}
 			}
 		}
+		if nacl.VPCKey == "" {
+			nacl.VPCKey = b.inferVPCFromSubnets(nacl.SubnetKeys)
+		}
+		sortNACLRules(nacl.IngressRules)
+		sortNACLRules(nacl.EgressRules)
 	}
-	for _, w := range b.snap.Workloads {
+
+	for _, k := range sortedMapKeys(b.snap.DBSubnetGroups) {
+		grp := b.snap.DBSubnetGroups[k]
+		if grp.VPCKey == "" {
+			grp.VPCKey = b.inferVPCFromSubnets(grp.SubnetKeys)
+		}
+	}
+
+	for _, k := range sortedMapKeys(b.snap.LoadBalancers) {
+		lb := b.snap.LoadBalancers[k]
+		if lb.VPCKey == "" {
+			lb.VPCKey = b.inferVPCFromSubnets(lb.SubnetKeys)
+		}
+	}
+
+	for _, k := range sortedMapKeys(b.snap.Workloads) {
+		w := b.snap.Workloads[k]
 		if w.VPCKey != "" {
 			continue
 		}
-		if len(w.SubnetKeys) > 0 {
-			if sub := b.subnetByKey[w.SubnetKeys[0]]; sub != nil {
-				w.VPCKey = sub.VPCKey
-			}
+		if vpcKey := b.inferVPCFromSubnets(w.SubnetKeys); vpcKey != "" {
+			w.VPCKey = vpcKey
 		} else if w.DBSubnetGroupName != "" {
 			if grp := b.dbGroupByKey[w.DBSubnetGroupName]; grp != nil {
 				w.VPCKey = grp.VPCKey
 			}
 		}
+		if w.VPCKey == "" {
+			w.VPCKey = b.inferVPCFromSGs(w.AttachedSGKeys)
+		}
 	}
 
 	return b.snap
+}
+
+func (b *snapshotBuilder) inferVPCFromSubnets(subnetKeys []string) string {
+	for _, sk := range subnetKeys {
+		if sub := b.subnetByKey[sk]; sub != nil && sub.VPCKey != "" {
+			return sub.VPCKey
+		}
+	}
+	return ""
+}
+
+func (b *snapshotBuilder) inferVPCFromSGs(sgKeys []string) string {
+	for _, sgk := range sgKeys {
+		if sg := b.sgByKey[sgk]; sg != nil && sg.VPCKey != "" {
+			return sg.VPCKey
+		}
+	}
+	return ""
 }
 
 func logicalKey(inst stateInstance) string {
@@ -306,6 +431,27 @@ func logicalKey(inst stateInstance) string {
 	case "aws_db_instance":
 		if ident := strVal(inst.attrs, "identifier"); ident != "" {
 			return ident
+		}
+		if id := strVal(inst.attrs, "id"); id != "" {
+			return id
+		}
+	case "aws_default_network_acl":
+		if id := strVal(inst.attrs, "id"); id != "" {
+			return id
+		}
+		if defID := strVal(inst.attrs, "default_network_acl_id"); defID != "" {
+			return defID
+		}
+	case "aws_lb", "aws_alb", "aws_lb_target_group", "aws_alb_target_group", "aws_lb_listener", "aws_alb_listener":
+		if arn := strVal(inst.attrs, "arn"); arn != "" {
+			return arn
+		}
+		if id := strVal(inst.attrs, "id"); id != "" {
+			return id
+		}
+	case "aws_eks_cluster":
+		if name := strVal(inst.attrs, "name"); name != "" {
+			return name
 		}
 		if id := strVal(inst.attrs, "id"); id != "" {
 			return id
@@ -331,6 +477,9 @@ func (b *snapshotBuilder) registerPrimary(inst stateInstance) {
 			TerraformAddress: inst.address,
 			CIDRBlock:        strVal(inst.attrs, "cidr_block"),
 			OriginLayer:      layer,
+		}
+		if defNACL := strVal(inst.attrs, "default_network_acl_id"); defNACL != "" {
+			b.defaultNACLToVPC[defNACL] = key
 		}
 	case "aws_subnet":
 		sub := &model.Subnet{
@@ -362,6 +511,94 @@ func (b *snapshotBuilder) registerPrimary(inst stateInstance) {
 		}
 		b.snap.RouteTables[key] = rt
 		registerAliases(b.rtByKey, rt, key, rt.CloudID, inst.address)
+	case "aws_network_acl", "aws_default_network_acl":
+		id := strVal(inst.attrs, "id")
+		defID := strVal(inst.attrs, "default_network_acl_id")
+		cloudID := firstNonEmpty(id, defID)
+		isDefault := inst.resType == "aws_default_network_acl" || (defID != "" && (id == "" || id == defID)) || boolVal(inst.attrs, "is_default")
+		nacl := &model.NetworkACL{
+			LogicalKey:       key,
+			CloudID:          cloudID,
+			TerraformAddress: inst.address,
+			IsDefault:        isDefault,
+			OriginLayer:      layer,
+		}
+		b.snap.NetworkACLs[key] = nacl
+		registerAliases(b.naclByKey, nacl, key, id, defID, inst.address)
+	case "aws_ec2_managed_prefix_list", "aws_prefix_list":
+		id := strVal(inst.attrs, "id")
+		name := strVal(inst.attrs, "name")
+		addrFamily := strVal(inst.attrs, "address_family")
+		if existing := b.snap.ManagedPrefixLists[key]; existing != nil {
+			if inst.mode != "data" {
+				existing.TerraformAddress = inst.address
+			} else if existing.TerraformAddress == "" {
+				existing.TerraformAddress = inst.address
+			}
+			if existing.CloudID == "" {
+				existing.CloudID = id
+			}
+			if existing.Name == "" {
+				existing.Name = name
+			}
+			if existing.AddressFamily == "" {
+				existing.AddressFamily = addrFamily
+			}
+			registerAliases(b.plByKey, existing, key, id, inst.address)
+			return
+		}
+		pl := &model.ManagedPrefixList{
+			LogicalKey:       key,
+			CloudID:          id,
+			TerraformAddress: inst.address,
+			Name:             name,
+			AddressFamily:    addrFamily,
+			OriginLayer:      layer,
+		}
+		b.snap.ManagedPrefixLists[key] = pl
+		registerAliases(b.plByKey, pl, key, id, inst.address)
+	case "aws_lb", "aws_alb":
+		arn := strVal(inst.attrs, "arn")
+		id := strVal(inst.attrs, "id")
+		lbType := strings.ToLower(strVal(inst.attrs, "load_balancer_type"))
+		if lbType == "" {
+			lbType = "application"
+		}
+		scheme := "internet-facing"
+		if boolVal(inst.attrs, "internal") {
+			scheme = "internal"
+		}
+		lb := &model.LoadBalancer{
+			LogicalKey:       key,
+			CloudID:          firstNonEmpty(arn, id),
+			TerraformAddress: inst.address,
+			Name:             strVal(inst.attrs, "name"),
+			Type:             lbType,
+			Scheme:           scheme,
+			DNSName:          strVal(inst.attrs, "dns_name"),
+			OriginLayer:      layer,
+		}
+		b.snap.LoadBalancers[key] = lb
+		registerAliases(b.lbByKey, lb, key, arn, id, inst.address)
+	case "aws_lb_target_group", "aws_alb_target_group":
+		arn := strVal(inst.attrs, "arn")
+		id := strVal(inst.attrs, "id")
+		targetType := strings.ToLower(strVal(inst.attrs, "target_type"))
+		if targetType == "" {
+			targetType = "instance"
+		}
+		tg := &model.TargetGroup{
+			LogicalKey:       key,
+			CloudID:          firstNonEmpty(arn, id),
+			TerraformAddress: inst.address,
+			Name:             strVal(inst.attrs, "name"),
+			Port:             intVal(inst.attrs, "port"),
+			Protocol:         strings.ToUpper(strVal(inst.attrs, "protocol")),
+			TargetType:       targetType,
+			OriginLayer:      layer,
+		}
+		b.snap.TargetGroups[key] = tg
+		registerAliases(b.tgByKey, tg, key, arn, id, inst.address)
 	case "aws_security_group":
 		sg := &model.SecurityGroup{
 			LogicalKey:       key,
@@ -419,6 +656,32 @@ func (b *snapshotBuilder) registerPrimary(inst stateInstance) {
 			Endpoint:           endpoint,
 			OriginLayer:        layer,
 		}
+	case "aws_ecs_service":
+		cloudID := firstNonEmpty(strVal(inst.attrs, "id"), strVal(inst.attrs, "name"))
+		b.snap.Workloads[key] = &model.Workload{
+			LogicalKey:       key,
+			TerraformAddress: inst.address,
+			CloudID:          cloudID,
+			Kind:             "ecs",
+			ClusterName:      strVal(inst.attrs, "cluster"),
+			OriginLayer:      layer,
+		}
+	case "aws_eks_cluster":
+		name := strVal(inst.attrs, "name")
+		cloudID := firstNonEmpty(name, strVal(inst.attrs, "id"))
+		w := &model.Workload{
+			LogicalKey:           key,
+			TerraformAddress:     inst.address,
+			CloudID:              cloudID,
+			Kind:                 "eks",
+			Port:                 6443,
+			Endpoint:             strVal(inst.attrs, "endpoint"),
+			ClusterName:          name,
+			EndpointPublicAccess: true,
+			OriginLayer:          layer,
+		}
+		b.snap.Workloads[key] = w
+		registerAliases(b.eksByKey, w, key, cloudID, name, strVal(inst.attrs, "id"), inst.address)
 	}
 }
 
@@ -449,6 +712,84 @@ func (b *snapshotBuilder) linkPrimary(inst stateInstance) {
 		for _, rMap := range mapSliceVal(inst.attrs, "route") {
 			appendRoute(rt, rMap)
 		}
+	case "aws_network_acl", "aws_default_network_acl":
+		nacl := b.snap.NetworkACLs[key]
+		if nacl == nil {
+			return
+		}
+		if vpcID := strVal(inst.attrs, "vpc_id"); vpcID != "" {
+			nacl.VPCKey = vpcID
+		}
+		for _, subID := range strSliceVal(inst.attrs, "subnet_ids") {
+			nacl.SubnetKeys = appendUnique(nacl.SubnetKeys, subID)
+		}
+		for _, ing := range mapSliceVal(inst.attrs, "ingress") {
+			appendNACLRule(nacl, ing, "rule_no", "rule_number", "action", "rule_action", false)
+		}
+		for _, eg := range mapSliceVal(inst.attrs, "egress") {
+			appendNACLRule(nacl, eg, "rule_no", "rule_number", "action", "rule_action", true)
+		}
+	case "aws_ec2_managed_prefix_list", "aws_prefix_list":
+		pl := b.snap.ManagedPrefixLists[key]
+		if pl == nil {
+			return
+		}
+		for _, entry := range mapSliceVal(inst.attrs, "entry") {
+			if c := strVal(entry, "cidr"); c != "" {
+				pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+			}
+		}
+		for _, entry := range mapSliceVal(inst.attrs, "entries") {
+			if c := strVal(entry, "cidr"); c != "" {
+				pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+			}
+		}
+		for _, c := range strSliceVal(inst.attrs, "cidr_blocks") {
+			pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+		}
+	case "aws_lb", "aws_alb":
+		lb := b.snap.LoadBalancers[key]
+		if lb == nil {
+			return
+		}
+		if vpcID := strVal(inst.attrs, "vpc_id"); vpcID != "" {
+			lb.VPCKey = vpcID
+		}
+		for _, subID := range strSliceVal(inst.attrs, "subnets") {
+			lb.SubnetKeys = appendUnique(lb.SubnetKeys, subID)
+		}
+		for _, sm := range mapSliceOrObjectVal(inst.attrs, "subnet_mapping") {
+			if subID := strVal(sm, "subnet_id"); subID != "" {
+				lb.SubnetKeys = appendUnique(lb.SubnetKeys, subID)
+			}
+		}
+		for _, sgID := range strSliceVal(inst.attrs, "security_groups") {
+			lb.SecurityGroupKeys = appendUnique(lb.SecurityGroupKeys, sgID)
+		}
+	case "aws_lb_target_group", "aws_alb_target_group":
+		if tg := b.snap.TargetGroups[key]; tg != nil {
+			if vpcID := strVal(inst.attrs, "vpc_id"); vpcID != "" {
+				tg.VPCKey = vpcID
+			}
+		}
+	case "aws_lb_listener", "aws_alb_listener":
+		lbARN := strVal(inst.attrs, "load_balancer_arn")
+		lb := b.lbByKey[lbARN]
+		if lb == nil {
+			return
+		}
+		arn := strVal(inst.attrs, "arn")
+		id := strVal(inst.attrs, "id")
+		listener := model.LBListener{
+			LogicalKey:             key,
+			CloudID:                firstNonEmpty(arn, id),
+			Port:                   intVal(inst.attrs, "port"),
+			Protocol:               strings.ToUpper(strVal(inst.attrs, "protocol")),
+			DefaultTargetGroupKeys: extractLBActionTargetGroups(inst.attrs, "default_action"),
+		}
+		lb.Listeners = append(lb.Listeners, listener)
+		ref := lbListenerRef{lb: lb, idx: len(lb.Listeners) - 1}
+		registerAliases(b.listenerByKey, ref, key, arn, id, inst.address)
 	case "aws_security_group":
 		sg := b.snap.SecurityGroups[key]
 		if sg == nil {
@@ -501,6 +842,55 @@ func (b *snapshotBuilder) linkPrimary(inst stateInstance) {
 		for _, sgID := range strSliceVal(inst.attrs, "vpc_security_group_ids") {
 			w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgID)
 		}
+	case "aws_ecs_service":
+		w := b.snap.Workloads[key]
+		if w == nil {
+			return
+		}
+		for _, nc := range mapSliceOrObjectVal(inst.attrs, "network_configuration") {
+			for _, subID := range strSliceVal(nc, "subnets") {
+				w.SubnetKeys = appendUnique(w.SubnetKeys, subID)
+			}
+			for _, sgID := range strSliceVal(nc, "security_groups") {
+				w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgID)
+			}
+			if ptr := boolPtrVal(nc, "assign_public_ip"); ptr != nil {
+				w.AssociatePublicIP = ptr
+			}
+		}
+		for _, lbBlk := range mapSliceOrObjectVal(inst.attrs, "load_balancer") {
+			if tgARN := strVal(lbBlk, "target_group_arn"); tgARN != "" {
+				w.TargetGroupKeys = appendUnique(w.TargetGroupKeys, tgARN)
+			}
+			if p := intVal(lbBlk, "container_port"); p > 0 {
+				w.ContainerPorts = appendUniqueInt(w.ContainerPorts, p)
+			}
+		}
+	case "aws_eks_cluster":
+		w := b.snap.Workloads[key]
+		if w == nil {
+			return
+		}
+		for _, vc := range mapSliceOrObjectVal(inst.attrs, "vpc_config") {
+			if vpcID := strVal(vc, "vpc_id"); vpcID != "" {
+				w.VPCKey = vpcID
+			}
+			for _, subID := range strSliceVal(vc, "subnet_ids") {
+				w.SubnetKeys = appendUnique(w.SubnetKeys, subID)
+			}
+			for _, sgID := range strSliceVal(vc, "security_group_ids") {
+				w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgID)
+			}
+			if clusterSG := strVal(vc, "cluster_security_group_id"); clusterSG != "" {
+				w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, clusterSG)
+			}
+			if ptr := boolPtrVal(vc, "endpoint_public_access"); ptr != nil {
+				w.EndpointPublicAccess = *ptr
+			}
+			for _, c := range strSliceVal(vc, "public_access_cidrs") {
+				w.PublicAccessCIDRs = appendUnique(w.PublicAccessCIDRs, normalizeCIDROrRaw(c))
+			}
+		}
 	case "aws_eip":
 		if eip := b.snap.EIPs[key]; eip != nil {
 			if instID := strVal(inst.attrs, "instance"); instID != "" {
@@ -535,6 +925,24 @@ func (b *snapshotBuilder) linkAssociationOrRule(inst stateInstance) {
 				rt.VPCKey = vpcID
 			}
 		}
+	case "aws_network_acl_rule":
+		naclID := strVal(inst.attrs, "network_acl_id")
+		if nacl := b.naclByKey[naclID]; nacl != nil {
+			appendNACLRule(nacl, inst.attrs, "rule_number", "rule_no", "rule_action", "action", boolVal(inst.attrs, "egress"))
+		}
+	case "aws_network_acl_association":
+		naclID := strVal(inst.attrs, "network_acl_id")
+		subID := strVal(inst.attrs, "subnet_id")
+		if nacl := b.naclByKey[naclID]; nacl != nil && subID != "" {
+			nacl.SubnetKeys = appendUnique(nacl.SubnetKeys, subID)
+		}
+	case "aws_ec2_managed_prefix_list_entry":
+		plID := strVal(inst.attrs, "prefix_list_id")
+		if pl := b.plByKey[plID]; pl != nil {
+			if c := strVal(inst.attrs, "cidr"); c != "" {
+				pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+			}
+		}
 	case "aws_security_group_rule":
 		if !strings.EqualFold(strVal(inst.attrs, "type"), "ingress") {
 			return
@@ -547,6 +955,41 @@ func (b *snapshotBuilder) linkAssociationOrRule(inst stateInstance) {
 		sgID := strVal(inst.attrs, "security_group_id")
 		if sg := b.sgByKey[sgID]; sg != nil {
 			appendVpcSGIngressRule(sg, inst.attrs)
+		}
+	case "aws_lb_target_group_attachment", "aws_alb_target_group_attachment":
+		tgARN := strVal(inst.attrs, "target_group_arn")
+		tg := b.tgByKey[tgARN]
+		if tg == nil {
+			return
+		}
+		targetID := strVal(inst.attrs, "target_id")
+		if targetID == "" {
+			return
+		}
+		target := model.LBTarget{
+			ID:   targetID,
+			Port: intVal(inst.attrs, "port"),
+		}
+		if !slices.Contains(tg.Targets, target) {
+			tg.Targets = append(tg.Targets, target)
+		}
+	case "aws_lb_listener_rule", "aws_alb_listener_rule":
+		listenerARN := strVal(inst.attrs, "listener_arn")
+		ref, ok := b.listenerByKey[listenerARN]
+		if !ok || ref.lb == nil || ref.idx < 0 || ref.idx >= len(ref.lb.Listeners) {
+			return
+		}
+		for _, tgKey := range extractLBActionTargetGroups(inst.attrs, "action") {
+			ref.lb.Listeners[ref.idx].RuleTargetGroupKeys = appendUnique(ref.lb.Listeners[ref.idx].RuleTargetGroupKeys, tgKey)
+		}
+	case "aws_eks_node_group":
+		clusterName := strVal(inst.attrs, "cluster_name")
+		cluster := b.eksByKey[clusterName]
+		if cluster == nil {
+			return
+		}
+		for _, subID := range strSliceVal(inst.attrs, "subnet_ids") {
+			cluster.SubnetKeys = appendUnique(cluster.SubnetKeys, subID)
 		}
 	case "aws_eip_association":
 		allocID := strVal(inst.attrs, "allocation_id")
@@ -589,6 +1032,77 @@ func (b *snapshotBuilder) linkAssociationOrRule(inst stateInstance) {
 			eip.PublicIP = pubIP
 		}
 	}
+}
+
+func extractLBActionTargetGroups(attrs map[string]any, blockName string) []string {
+	var out []string
+	for _, act := range mapSliceOrObjectVal(attrs, blockName) {
+		if tgARN := strVal(act, "target_group_arn"); tgARN != "" {
+			out = appendUnique(out, tgARN)
+		}
+		for _, fwd := range mapSliceOrObjectVal(act, "forward") {
+			for _, tgBlk := range mapSliceOrObjectVal(fwd, "target_group") {
+				if arn := strVal(tgBlk, "arn"); arn != "" {
+					out = appendUnique(out, arn)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func appendNACLRule(nacl *model.NetworkACL, attrs map[string]any, ruleNoField, fallbackRuleNoField, actionField, fallbackActionField string, egress bool) {
+	ruleNo := intVal(attrs, ruleNoField)
+	if ruleNo == 0 && fallbackRuleNoField != "" {
+		ruleNo = intVal(attrs, fallbackRuleNoField)
+	}
+	proto, fromPort, toPort := normalizeRulePorts(strOrNumVal(attrs, "protocol"), attrs)
+	action := strings.ToLower(firstNonEmpty(strVal(attrs, actionField), strVal(attrs, fallbackActionField)))
+
+	for _, rawCIDR := range []string{strVal(attrs, "cidr_block"), strVal(attrs, "ipv6_cidr_block")} {
+		if rawCIDR == "" {
+			continue
+		}
+		rule := model.NACLRule{
+			RuleNumber: ruleNo,
+			Protocol:   proto,
+			FromPort:   fromPort,
+			ToPort:     toPort,
+			CIDR:       normalizeCIDROrRaw(rawCIDR),
+			Action:     action,
+			Egress:     egress,
+		}
+		if egress {
+			if !slices.Contains(nacl.EgressRules, rule) {
+				nacl.EgressRules = append(nacl.EgressRules, rule)
+			}
+		} else {
+			if !slices.Contains(nacl.IngressRules, rule) {
+				nacl.IngressRules = append(nacl.IngressRules, rule)
+			}
+		}
+	}
+}
+
+func sortNACLRules(rules []model.NACLRule) {
+	slices.SortFunc(rules, func(a, b model.NACLRule) int {
+		if c := cmp.Compare(a.RuleNumber, b.RuleNumber); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.CIDR, b.CIDR); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Protocol, b.Protocol); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.FromPort, b.FromPort); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ToPort, b.ToPort); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Action, b.Action)
+	})
 }
 
 func appendRoute(rt *model.RouteTable, attrs map[string]any) {
@@ -728,6 +1242,24 @@ func strVal(m map[string]any, key string) string {
 	return strings.TrimSpace(s)
 }
 
+func strOrNumVal(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	switch v := m[key].(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	default:
+		return ""
+	}
+}
+
 func boolVal(m map[string]any, key string) bool {
 	if m == nil {
 		return false
@@ -803,6 +1335,26 @@ func mapSliceVal(m map[string]any, key string) []map[string]any {
 	return out
 }
 
+func mapSliceOrObjectVal(m map[string]any, key string) []map[string]any {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, elem := range v {
+			if sub, ok := elem.(map[string]any); ok {
+				out = append(out, sub)
+			}
+		}
+		return out
+	case map[string]any:
+		return []map[string]any{v}
+	default:
+		return nil
+	}
+}
+
 func registerAliases[T any](index map[string]T, val T, keys ...string) {
 	for _, k := range keys {
 		trimmed := strings.TrimSpace(k)
@@ -815,6 +1367,13 @@ func registerAliases[T any](index map[string]T, val T, keys ...string) {
 func appendUnique(slice []string, item string) []string {
 	item = strings.TrimSpace(item)
 	if item == "" || slices.Contains(slice, item) {
+		return slice
+	}
+	return append(slice, item)
+}
+
+func appendUniqueInt(slice []int, item int) []int {
+	if slices.Contains(slice, item) {
 		return slice
 	}
 	return append(slice, item)

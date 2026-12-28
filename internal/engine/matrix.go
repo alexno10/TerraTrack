@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/alexno10/TerraTrack/internal/config"
 	"github.com/alexno10/TerraTrack/internal/ingest/aws"
 	"github.com/alexno10/TerraTrack/internal/ingest/tfplan"
 	"github.com/alexno10/TerraTrack/internal/ingest/tfstate"
@@ -47,6 +48,8 @@ type RunOptions struct {
 	Mode             CommandMode
 	PlanPath         string
 	StatePath        string
+	ConfigPath       string
+	Config           *config.Config
 	Plan             *tfplan.PlanBundle
 	State            *tfstate.StateBundle
 	Live             *aws.CollectResult
@@ -183,6 +186,18 @@ func affectedRulesForCollectorAction(action string, hasOfflineFlowCoverage bool)
 		return []string{"TT-OBS-001", "TT-NET-003", "TT-NET-004"}
 	case "ec2:DescribeSecurityGroups", "ec2:DescribeSecurityGroupRules":
 		return []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-NET-004", "TT-DRIFT-001", "TT-DRIFT-002"}
+	case "ec2:DescribeNetworkAcls", "ec2:DescribeManagedPrefixLists", "ec2:GetManagedPrefixListEntries":
+		return []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-NET-004", "TT-DRIFT-002"}
+	case "elasticloadbalancing:DescribeLoadBalancers",
+		"elasticloadbalancing:DescribeListeners",
+		"elasticloadbalancing:DescribeRules",
+		"elasticloadbalancing:DescribeTargetGroups",
+		"elasticloadbalancing:DescribeTargetHealth":
+		return []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-DRIFT-003"}
+	case "ecs:ListClusters", "ecs:ListServices", "ecs:DescribeServices", "ecs:ListTasks", "ecs:DescribeTasks":
+		return []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-NET-004", "TT-DRIFT-003", "TT-OBS-001"}
+	case "eks:ListClusters", "eks:DescribeCluster":
+		return []string{"TT-NET-001", "TT-DRIFT-001", "TT-DRIFT-003"}
 	case "ec2:DescribeVpcs", "ec2:DescribeSubnets", "ec2:DescribeRouteTables", "ec2:DescribeInternetGateways":
 		return []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-NET-004", "TT-DRIFT-001", "TT-DRIFT-003", "TT-OBS-001"}
 	case "ec2:DescribeInstances", "ec2:DescribeAddresses", "ec2:DescribeNetworkInterfaces", "rds:DescribeDBInstances", "rds:DescribeDBSubnetGroups":

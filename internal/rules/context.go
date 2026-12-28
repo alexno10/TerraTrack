@@ -30,6 +30,7 @@ type EvalContext struct {
 	CloudIDByAddress map[string]string
 	RuntimeMinWindow time.Duration
 	FailedCollectors map[string]string
+	PortPolicy       *model.PortPolicy
 }
 
 // Rule evaluates a single TerraTrack assurance check against an EvalContext.
@@ -89,6 +90,13 @@ func effectiveMinWindow(ctx *EvalContext) time.Duration {
 	return defaultRuntimeMinWindow
 }
 
+func effectivePortPolicy(ctx *EvalContext) model.PortPolicy {
+	if ctx != nil && ctx.PortPolicy != nil {
+		return *ctx.PortPolicy
+	}
+	return model.DefaultPortPolicy()
+}
+
 func resourceAddress(ctx *EvalContext, tfAddr, cloudID string) string {
 	if addr := strings.TrimSpace(tfAddr); addr != "" {
 		return addr
@@ -130,10 +138,16 @@ func canonicalSGKey(ctx *EvalContext, sg *model.SecurityGroup) string {
 }
 
 func workloadResourceType(kind string) string {
-	if strings.EqualFold(strings.TrimSpace(kind), "rds") {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "rds":
 		return "aws_db_instance"
+	case "ecs":
+		return "aws_ecs_service"
+	case "eks":
+		return "aws_eks_cluster"
+	default:
+		return "aws_instance"
 	}
-	return "aws_instance"
 }
 
 func workloadResourceRef(ctx *EvalContext, w *model.Workload) model.ResourceRef {
@@ -165,6 +179,88 @@ func isAnyCIDRRule(rule model.IngressRule) bool {
 		return false
 	}
 	return model.IsAnyCIDR(rule.CanonicalTarget)
+}
+
+func isPublicExposureCIDRRule(rule model.IngressRule) bool {
+	if isAnyCIDRRule(rule) {
+		return true
+	}
+	if rule.ExpandedFromPrefixList != "" && (rule.TargetType == "cidr_v4" || rule.TargetType == "cidr_v6") {
+		return prefixHasPublicIP(rule.CanonicalTarget)
+	}
+	return false
+}
+
+func expandedSGRules(topo *graph.Topology, sg *model.SecurityGroup) []model.IngressRule {
+	if sg == nil {
+		return nil
+	}
+	rules := sg.IngressRules
+	if topo != nil {
+		rules, _ = topo.ExpandIngressRules(sg.IngressRules)
+	}
+	out := slices.Clone(rules)
+	slices.SortFunc(out, func(a, b model.IngressRule) int {
+		if c := cmp.Compare(a.CanonicalKey(), b.CanonicalKey()); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.ExpandedFromPrefixList, b.ExpandedFromPrefixList)
+	})
+	return out
+}
+
+func lbTypeLabel(lbType string) string {
+	switch strings.ToLower(strings.TrimSpace(lbType)) {
+	case "network":
+		return "NLB"
+	case "application", "":
+		return "ALB"
+	default:
+		return strings.ToUpper(strings.TrimSpace(lbType))
+	}
+}
+
+func lbDisplayName(p graph.LoadBalancerPath) string {
+	if name := strings.TrimSpace(p.LoadBalancerName); name != "" {
+		return name
+	}
+	return strings.TrimSpace(p.LoadBalancerKey)
+}
+
+func formatLBPathEvidence(p graph.LoadBalancerPath) string {
+	return fmt.Sprintf("via internet-facing %s %s (listener %s/%d -> target group %s:%d)",
+		lbTypeLabel(p.LoadBalancerType), lbDisplayName(p),
+		p.ListenerProtocol, p.ListenerPort,
+		p.TargetGroupKey, p.TargetPort)
+}
+
+func lbPathMatchesTarget(p graph.LoadBalancerPath, proto string, port int, wildcard bool) bool {
+	normProto := model.NormalizeProtocol(proto)
+	tProto := model.NormalizeProtocol(p.TargetProtocol)
+	lProto := model.NormalizeProtocol(p.ListenerProtocol)
+	if wildcard {
+		if normProto == "all" {
+			return true
+		}
+		return tProto == normProto || tProto == "all" || lProto == normProto || lProto == "all"
+	}
+	if (tProto == normProto || tProto == "all") && p.TargetPort == port {
+		return true
+	}
+	if (lProto == normProto || lProto == "all") && p.ListenerPort == port {
+		return true
+	}
+	return false
+}
+
+func formatEKSAccessEvidence(w *model.Workload) string {
+	cidrs := slices.Clone(w.PublicAccessCIDRs)
+	slices.Sort(cidrs)
+	cidrText := strings.Join(cidrs, ", ")
+	if cidrText == "" && w.EndpointPublicAccess {
+		cidrText = "0.0.0.0/0"
+	}
+	return fmt.Sprintf("endpoint_public_access=%t, public_access_cidrs=[%s]", w.EndpointPublicAccess, cidrText)
 }
 
 func isBroadCIDRRule(rule model.IngressRule) bool {
@@ -400,6 +496,9 @@ func workloadLayerEvidence(ctx *EvalContext, snap *model.LayerSnapshot, ref *mod
 	if w == nil {
 		return fmt.Sprintf("not present in %s snapshot", snap.Layer)
 	}
+	if strings.EqualFold(w.Kind, "eks") {
+		return formatEKSAccessEvidence(w)
+	}
 	topo := topologyFor(ctx, snap)
 	exp := topo.ResolveWorkloadExposure(*w)
 
@@ -431,16 +530,37 @@ func workloadLayerEvidence(ctx *EvalContext, snap *model.LayerSnapshot, ref *mod
 		parts = append(parts, "private subnet(s) only")
 	}
 
+	var lbHits []string
+	for _, p := range exp.LoadBalancerPaths {
+		if lbPathMatchesTarget(p, proto, port, wildcard) {
+			lbHits = append(lbHits, formatLBPathEvidence(p))
+		}
+	}
+	slices.Sort(lbHits)
+	lbHits = slices.Compact(lbHits)
+	if len(lbHits) > 0 {
+		parts = append(parts, strings.Join(lbHits, "; "))
+	}
+
 	sgIndex := buildSGAliasIndex(snap)
 	var ruleHits []string
 	for _, sg := range attachedSGsForWorkload(ctx, snap, sgIndex, w) {
-		for _, r := range sg.IngressRules {
-			if !isAnyCIDRRule(r) {
+		for _, r := range expandedSGRules(topo, sg) {
+			if !isPublicExposureCIDRRule(r) {
 				continue
 			}
+			hit := false
 			if wildcard && isWildcardPortRule(r) && model.NormalizeProtocol(r.Protocol) == proto {
-				ruleHits = append(ruleHits, fmt.Sprintf("%s allows %s", canonicalSGKey(ctx, sg), r.CanonicalKey()))
+				hit = true
 			} else if !wildcard && r.Covers(proto, port) {
+				hit = true
+			}
+			if !hit {
+				continue
+			}
+			if r.ExpandedFromPrefixList != "" {
+				ruleHits = append(ruleHits, fmt.Sprintf("%s allows %s (via prefix list %s)", canonicalSGKey(ctx, sg), r.CanonicalKey(), r.ExpandedFromPrefixList))
+			} else {
 				ruleHits = append(ruleHits, fmt.Sprintf("%s allows %s", canonicalSGKey(ctx, sg), r.CanonicalKey()))
 			}
 		}
@@ -449,7 +569,7 @@ func workloadLayerEvidence(ctx *EvalContext, snap *model.LayerSnapshot, ref *mod
 	ruleHits = slices.Compact(ruleHits)
 	if len(ruleHits) > 0 {
 		parts = append(parts, strings.Join(ruleHits, "; "))
-	} else if len(w.AttachedSGKeys) > 0 {
+	} else if len(lbHits) == 0 && len(w.AttachedSGKeys) > 0 {
 		parts = append(parts, "no matching open-CIDR SG rule")
 	}
 
@@ -464,19 +584,44 @@ func sgRuleLayerEvidence(ctx *EvalContext, snap *model.LayerSnapshot, sgRef *mod
 	if sg == nil {
 		return fmt.Sprintf("not present in %s snapshot", snap.Layer)
 	}
+	topo := topologyFor(ctx, snap)
 	found := false
-	for _, r := range sg.IngressRules {
+	fromPL := ""
+	for _, r := range expandedSGRules(topo, sg) {
 		if r.CanonicalKey() == ruleKey {
 			found = true
-			break
+			if r.ExpandedFromPrefixList == "" {
+				fromPL = ""
+				break
+			}
+			if fromPL == "" {
+				fromPL = r.ExpandedFromPrefixList
+			}
+		}
+	}
+	if !found {
+		for _, r := range sg.IngressRules {
+			if r.CanonicalKey() == ruleKey {
+				found = true
+				break
+			}
 		}
 	}
 	sgLabel := canonicalSGKey(ctx, sg)
 	if !found {
 		return fmt.Sprintf("%s does not contain ingress rule %s", sgLabel, ruleKey)
 	}
-	if note != "" {
-		return fmt.Sprintf("%s permits %s (%s)", sgLabel, ruleKey, note)
+	extra := note
+	if fromPL != "" {
+		plNote := fmt.Sprintf("via prefix list %s", fromPL)
+		if extra != "" {
+			extra = plNote + "; " + extra
+		} else {
+			extra = plNote
+		}
+	}
+	if extra != "" {
+		return fmt.Sprintf("%s permits %s (%s)", sgLabel, ruleKey, extra)
 	}
 	return fmt.Sprintf("%s permits %s", sgLabel, ruleKey)
 }
@@ -520,9 +665,8 @@ func sortedIngressRules(rules []model.IngressRule) []model.IngressRule {
 	return out
 }
 
-func isSensitivePort(proto string, port int) bool {
-	tier, _ := model.ClassifySensitivePort(proto, port, port)
-	return tier != model.TierNone
+func isSensitivePort(ctx *EvalContext, proto string, port int) bool {
+	return effectivePortPolicy(ctx).IsSensitive(proto, port)
 }
 
 func formatPortLabel(proto string, port int, wildcard bool) string {

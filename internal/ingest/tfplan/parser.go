@@ -1,6 +1,7 @@
 package tfplan
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,7 +43,6 @@ var (
 		"local":     {},
 		"self":      {},
 		"terraform": {},
-		"data":      {},
 	}
 )
 
@@ -197,13 +197,17 @@ func isDeleteOnly(actions []string) bool {
 	return len(actions) == 1 && actions[0] == "delete"
 }
 
+func isSupportedDataResource(resType string) bool {
+	return resType == "aws_ec2_managed_prefix_list" || resType == "aws_prefix_list"
+}
+
 func collectManagedResources(mod *rawModule, skip map[string]bool) []rawResource {
 	if mod == nil {
 		return nil
 	}
 	var out []rawResource
 	for _, res := range mod.Resources {
-		if res.Mode != "" && res.Mode != "managed" {
+		if res.Mode != "" && res.Mode != "managed" && !(res.Mode == "data" && isSupportedDataResource(res.Type)) {
 			continue
 		}
 		if skip != nil && skip[res.Address] {
@@ -227,10 +231,19 @@ func isCloudIDTrackedType(resType string) bool {
 		"aws_internet_gateway",
 		"aws_egress_only_internet_gateway",
 		"aws_route_table",
+		"aws_network_acl",
+		"aws_default_network_acl",
+		"aws_ec2_managed_prefix_list",
+		"aws_lb",
+		"aws_alb",
+		"aws_lb_target_group",
+		"aws_alb_target_group",
 		"aws_security_group",
 		"aws_eip",
 		"aws_instance",
-		"aws_db_instance":
+		"aws_db_instance",
+		"aws_ecs_service",
+		"aws_eks_cluster":
 		return true
 	default:
 		return false
@@ -239,18 +252,58 @@ func isCloudIDTrackedType(resType string) bool {
 
 func registerCloudIDMaps(bundle *PlanBundle, resources []rawResource) {
 	for _, res := range resources {
-		if !isCloudIDTrackedType(res.Type) {
+		if res.Mode == "data" || !isCloudIDTrackedType(res.Type) {
 			continue
 		}
 		id := strVal(res.Values, "id")
 		cloudID := id
-		if res.Type == "aws_db_instance" {
+		switch res.Type {
+		case "aws_db_instance":
 			identifier := strVal(res.Values, "identifier")
 			if identifier != "" {
 				cloudID = identifier
 				if identifier != id {
 					bundle.AddressByCloudID[identifier] = res.Address
 				}
+			}
+		case "aws_default_network_acl":
+			defID := strVal(res.Values, "default_network_acl_id")
+			if defID != "" {
+				if cloudID == "" {
+					cloudID = defID
+				}
+				if defID != id {
+					bundle.AddressByCloudID[defID] = res.Address
+				}
+			}
+		case "aws_lb", "aws_alb", "aws_lb_target_group", "aws_alb_target_group":
+			arn := strVal(res.Values, "arn")
+			if arn != "" {
+				cloudID = arn
+				if arn != id {
+					bundle.AddressByCloudID[arn] = res.Address
+				}
+			}
+		case "aws_ecs_service":
+			name := strVal(res.Values, "name")
+			if cloudID == "" && name != "" {
+				cloudID = name
+			}
+			if name != "" && name != id {
+				if _, exists := bundle.AddressByCloudID[name]; !exists {
+					bundle.AddressByCloudID[name] = res.Address
+				}
+			}
+		case "aws_eks_cluster":
+			name := strVal(res.Values, "name")
+			if name != "" {
+				cloudID = name
+				if name != id {
+					bundle.AddressByCloudID[name] = res.Address
+				}
+			}
+			if arn := strVal(res.Values, "arn"); arn != "" && arn != id && arn != name {
+				bundle.AddressByCloudID[arn] = res.Address
 			}
 		}
 		if id != "" {
@@ -297,9 +350,15 @@ func extractMetadata(bundle *PlanBundle, raw *rawPlan, planned, prior []rawResou
 	}
 
 	for _, res := range planned {
+		if res.Mode == "data" {
+			continue
+		}
 		scan(res.Values)
 	}
 	for _, res := range prior {
+		if res.Mode == "data" {
+			continue
+		}
 		scan(res.Values)
 	}
 	for _, ch := range bundle.Changes {
@@ -360,31 +419,50 @@ func findAWSARNMetadata(v any) (accountID, region string) {
 	return accountID, region
 }
 
+type lbListenerRef struct {
+	lb  *model.LoadBalancer
+	idx int
+}
+
 type snapshotBuilder struct {
-	snap          *model.LayerSnapshot
-	unknownByAddr map[string]map[string]any
-	resolver      *configResolver
-	keyByAddr     map[string]string
-	sgByKey       map[string]*model.SecurityGroup
-	rtByKey       map[string]*model.RouteTable
-	eipByKey      map[string]*model.EIP
-	eipByPublicIP map[string]*model.EIP
-	subnetByKey   map[string]*model.Subnet
-	dbGroupByKey  map[string]*model.DBSubnetGroup
+	snap             *model.LayerSnapshot
+	unknownByAddr    map[string]map[string]any
+	resolver         *configResolver
+	keyByAddr        map[string]string
+	sgByKey          map[string]*model.SecurityGroup
+	rtByKey          map[string]*model.RouteTable
+	naclByKey        map[string]*model.NetworkACL
+	defaultNACLToVPC map[string]string
+	plByKey          map[string]*model.ManagedPrefixList
+	lbByKey          map[string]*model.LoadBalancer
+	tgByKey          map[string]*model.TargetGroup
+	listenerByKey    map[string]lbListenerRef
+	eksByKey         map[string]*model.Workload
+	eipByKey         map[string]*model.EIP
+	eipByPublicIP    map[string]*model.EIP
+	subnetByKey      map[string]*model.Subnet
+	dbGroupByKey     map[string]*model.DBSubnetGroup
 }
 
 func buildSnapshot(layer model.Layer, resources []rawResource, unknownByAddr map[string]map[string]any, resolver *configResolver) *model.LayerSnapshot {
 	b := &snapshotBuilder{
-		snap:          model.NewLayerSnapshot(layer),
-		unknownByAddr: unknownByAddr,
-		resolver:      resolver,
-		keyByAddr:     make(map[string]string, len(resources)),
-		sgByKey:       make(map[string]*model.SecurityGroup),
-		rtByKey:       make(map[string]*model.RouteTable),
-		eipByKey:      make(map[string]*model.EIP),
-		eipByPublicIP: make(map[string]*model.EIP),
-		subnetByKey:   make(map[string]*model.Subnet),
-		dbGroupByKey:  make(map[string]*model.DBSubnetGroup),
+		snap:             model.NewLayerSnapshot(layer),
+		unknownByAddr:    unknownByAddr,
+		resolver:         resolver,
+		keyByAddr:        make(map[string]string, len(resources)),
+		sgByKey:          make(map[string]*model.SecurityGroup),
+		rtByKey:          make(map[string]*model.RouteTable),
+		naclByKey:        make(map[string]*model.NetworkACL),
+		defaultNACLToVPC: make(map[string]string),
+		plByKey:          make(map[string]*model.ManagedPrefixList),
+		lbByKey:          make(map[string]*model.LoadBalancer),
+		tgByKey:          make(map[string]*model.TargetGroup),
+		listenerByKey:    make(map[string]lbListenerRef),
+		eksByKey:         make(map[string]*model.Workload),
+		eipByKey:         make(map[string]*model.EIP),
+		eipByPublicIP:    make(map[string]*model.EIP),
+		subnetByKey:      make(map[string]*model.Subnet),
+		dbGroupByKey:     make(map[string]*model.DBSubnetGroup),
 	}
 
 	for _, res := range resources {
@@ -392,32 +470,80 @@ func buildSnapshot(layer model.Layer, resources []rawResource, unknownByAddr map
 	}
 
 	for _, res := range resources {
-		b.linkEntity(res)
+		b.linkPrimary(res)
 	}
 
-	for _, grp := range b.snap.DBSubnetGroups {
-		if grp.VPCKey == "" && len(grp.SubnetKeys) > 0 {
-			if sub := b.subnetByKey[grp.SubnetKeys[0]]; sub != nil {
-				grp.VPCKey = sub.VPCKey
+	for _, res := range resources {
+		b.linkAssociationOrRule(res)
+	}
+
+	for _, k := range sortedMapKeys(b.snap.NetworkACLs) {
+		nacl := b.snap.NetworkACLs[k]
+		if nacl.CloudID != "" {
+			if vpcKey, ok := b.defaultNACLToVPC[nacl.CloudID]; ok {
+				nacl.IsDefault = true
+				if nacl.VPCKey == "" {
+					nacl.VPCKey = vpcKey
+				}
 			}
 		}
+		if nacl.VPCKey == "" {
+			nacl.VPCKey = b.inferVPCFromSubnets(nacl.SubnetKeys)
+		}
+		sortNACLRules(nacl.IngressRules)
+		sortNACLRules(nacl.EgressRules)
 	}
-	for _, w := range b.snap.Workloads {
+
+	for _, k := range sortedMapKeys(b.snap.DBSubnetGroups) {
+		grp := b.snap.DBSubnetGroups[k]
+		if grp.VPCKey == "" {
+			grp.VPCKey = b.inferVPCFromSubnets(grp.SubnetKeys)
+		}
+	}
+
+	for _, k := range sortedMapKeys(b.snap.LoadBalancers) {
+		lb := b.snap.LoadBalancers[k]
+		if lb.VPCKey == "" {
+			lb.VPCKey = b.inferVPCFromSubnets(lb.SubnetKeys)
+		}
+	}
+
+	for _, k := range sortedMapKeys(b.snap.Workloads) {
+		w := b.snap.Workloads[k]
 		if w.VPCKey != "" {
 			continue
 		}
-		if len(w.SubnetKeys) > 0 {
-			if sub := b.subnetByKey[w.SubnetKeys[0]]; sub != nil {
-				w.VPCKey = sub.VPCKey
-			}
+		if vpcKey := b.inferVPCFromSubnets(w.SubnetKeys); vpcKey != "" {
+			w.VPCKey = vpcKey
 		} else if w.DBSubnetGroupName != "" {
 			if grp := b.dbGroupByKey[w.DBSubnetGroupName]; grp != nil {
 				w.VPCKey = grp.VPCKey
 			}
 		}
+		if w.VPCKey == "" {
+			w.VPCKey = b.inferVPCFromSGs(w.AttachedSGKeys)
+		}
 	}
 
 	return b.snap
+}
+
+func (b *snapshotBuilder) inferVPCFromSubnets(subnetKeys []string) string {
+	for _, sk := range subnetKeys {
+		if sub := b.subnetByKey[sk]; sub != nil && sub.VPCKey != "" {
+			return sub.VPCKey
+		}
+	}
+	return ""
+}
+
+func (b *snapshotBuilder) inferVPCFromSGs(sgKeys []string) string {
+	for _, sgk := range sgKeys {
+		if sg := b.sgByKey[sgk]; sg != nil && sg.VPCKey != "" {
+			return sg.VPCKey
+		}
+	}
+	return ""
 }
 
 func logicalKey(res rawResource) string {
@@ -432,6 +558,27 @@ func logicalKey(res rawResource) string {
 	case "aws_db_instance":
 		if ident := strVal(res.Values, "identifier"); ident != "" {
 			return ident
+		}
+		if id := strVal(res.Values, "id"); id != "" {
+			return id
+		}
+	case "aws_default_network_acl":
+		if id := strVal(res.Values, "id"); id != "" {
+			return id
+		}
+		if defID := strVal(res.Values, "default_network_acl_id"); defID != "" {
+			return defID
+		}
+	case "aws_lb", "aws_alb", "aws_lb_target_group", "aws_alb_target_group", "aws_lb_listener", "aws_alb_listener":
+		if arn := strVal(res.Values, "arn"); arn != "" {
+			return arn
+		}
+		if id := strVal(res.Values, "id"); id != "" {
+			return id
+		}
+	case "aws_eks_cluster", "aws_ecs_cluster":
+		if name := strVal(res.Values, "name"); name != "" {
+			return name
 		}
 		if id := strVal(res.Values, "id"); id != "" {
 			return id
@@ -457,6 +604,9 @@ func (b *snapshotBuilder) registerPrimary(res rawResource) {
 			TerraformAddress: res.Address,
 			CIDRBlock:        strVal(res.Values, "cidr_block"),
 			OriginLayer:      layer,
+		}
+		if defNACL := strVal(res.Values, "default_network_acl_id"); defNACL != "" {
+			b.defaultNACLToVPC[defNACL] = key
 		}
 	case "aws_subnet":
 		sub := &model.Subnet{
@@ -488,6 +638,94 @@ func (b *snapshotBuilder) registerPrimary(res rawResource) {
 		}
 		b.snap.RouteTables[key] = rt
 		registerAliases(b.rtByKey, rt, key, rt.CloudID, res.Address)
+	case "aws_network_acl", "aws_default_network_acl":
+		id := strVal(res.Values, "id")
+		defID := strVal(res.Values, "default_network_acl_id")
+		cloudID := firstNonEmpty(id, defID)
+		isDefault := res.Type == "aws_default_network_acl" || (defID != "" && (id == "" || id == defID)) || boolVal(res.Values, "is_default")
+		nacl := &model.NetworkACL{
+			LogicalKey:       key,
+			CloudID:          cloudID,
+			TerraformAddress: res.Address,
+			IsDefault:        isDefault,
+			OriginLayer:      layer,
+		}
+		b.snap.NetworkACLs[key] = nacl
+		registerAliases(b.naclByKey, nacl, key, id, defID, res.Address)
+	case "aws_ec2_managed_prefix_list", "aws_prefix_list":
+		id := strVal(res.Values, "id")
+		name := strVal(res.Values, "name")
+		addrFamily := strVal(res.Values, "address_family")
+		if existing := b.snap.ManagedPrefixLists[key]; existing != nil {
+			if res.Mode != "data" {
+				existing.TerraformAddress = res.Address
+			} else if existing.TerraformAddress == "" {
+				existing.TerraformAddress = res.Address
+			}
+			if existing.CloudID == "" {
+				existing.CloudID = id
+			}
+			if existing.Name == "" {
+				existing.Name = name
+			}
+			if existing.AddressFamily == "" {
+				existing.AddressFamily = addrFamily
+			}
+			registerAliases(b.plByKey, existing, key, id, res.Address)
+			return
+		}
+		pl := &model.ManagedPrefixList{
+			LogicalKey:       key,
+			CloudID:          id,
+			TerraformAddress: res.Address,
+			Name:             name,
+			AddressFamily:    addrFamily,
+			OriginLayer:      layer,
+		}
+		b.snap.ManagedPrefixLists[key] = pl
+		registerAliases(b.plByKey, pl, key, id, res.Address)
+	case "aws_lb", "aws_alb":
+		arn := strVal(res.Values, "arn")
+		id := strVal(res.Values, "id")
+		lbType := strings.ToLower(strVal(res.Values, "load_balancer_type"))
+		if lbType == "" {
+			lbType = "application"
+		}
+		scheme := "internet-facing"
+		if boolVal(res.Values, "internal") {
+			scheme = "internal"
+		}
+		lb := &model.LoadBalancer{
+			LogicalKey:       key,
+			CloudID:          firstNonEmpty(arn, id),
+			TerraformAddress: res.Address,
+			Name:             strVal(res.Values, "name"),
+			Type:             lbType,
+			Scheme:           scheme,
+			DNSName:          strVal(res.Values, "dns_name"),
+			OriginLayer:      layer,
+		}
+		b.snap.LoadBalancers[key] = lb
+		registerAliases(b.lbByKey, lb, key, arn, id, res.Address)
+	case "aws_lb_target_group", "aws_alb_target_group":
+		arn := strVal(res.Values, "arn")
+		id := strVal(res.Values, "id")
+		targetType := strings.ToLower(strVal(res.Values, "target_type"))
+		if targetType == "" {
+			targetType = "instance"
+		}
+		tg := &model.TargetGroup{
+			LogicalKey:       key,
+			CloudID:          firstNonEmpty(arn, id),
+			TerraformAddress: res.Address,
+			Name:             strVal(res.Values, "name"),
+			Port:             intVal(res.Values, "port"),
+			Protocol:         strings.ToUpper(strVal(res.Values, "protocol")),
+			TargetType:       targetType,
+			OriginLayer:      layer,
+		}
+		b.snap.TargetGroups[key] = tg
+		registerAliases(b.tgByKey, tg, key, arn, id, res.Address)
 	case "aws_security_group":
 		sg := &model.SecurityGroup{
 			LogicalKey:       key,
@@ -534,7 +772,7 @@ func (b *snapshotBuilder) registerPrimary(res rawResource) {
 			IPv6Addresses:    strSliceVal(res.Values, "ipv6_addresses"),
 			OriginLayer:      layer,
 		}
-		if !isUnknownAttr(b.unknownByAddr[res.Address], "associate_public_ip_address") {
+		if !isExactUnknownAttr(b.unknownByAddr[res.Address], "associate_public_ip_address") {
 			w.AssociatePublicIP = boolPtrVal(res.Values, "associate_public_ip_address")
 		}
 		b.snap.Workloads[key] = w
@@ -557,10 +795,35 @@ func (b *snapshotBuilder) registerPrimary(res rawResource) {
 			Endpoint:           endpoint,
 			OriginLayer:        layer,
 		}
+	case "aws_ecs_service":
+		cloudID := firstNonEmpty(strVal(res.Values, "id"), strVal(res.Values, "name"))
+		b.snap.Workloads[key] = &model.Workload{
+			LogicalKey:       key,
+			TerraformAddress: res.Address,
+			CloudID:          cloudID,
+			Kind:             "ecs",
+			OriginLayer:      layer,
+		}
+	case "aws_eks_cluster":
+		name := strVal(res.Values, "name")
+		cloudID := firstNonEmpty(name, strVal(res.Values, "id"))
+		w := &model.Workload{
+			LogicalKey:           key,
+			TerraformAddress:     res.Address,
+			CloudID:              cloudID,
+			Kind:                 "eks",
+			Port:                 6443,
+			Endpoint:             strVal(res.Values, "endpoint"),
+			ClusterName:          name,
+			EndpointPublicAccess: true,
+			OriginLayer:          layer,
+		}
+		b.snap.Workloads[key] = w
+		registerAliases(b.eksByKey, w, key, cloudID, name, strVal(res.Values, "id"), res.Address)
 	}
 }
 
-func (b *snapshotBuilder) linkEntity(res rawResource) {
+func (b *snapshotBuilder) linkPrimary(res rawResource) {
 	unk := b.unknownByAddr[res.Address]
 	key := b.keyByAddr[res.Address]
 
@@ -587,26 +850,99 @@ func (b *snapshotBuilder) linkEntity(res rawResource) {
 			}
 			b.appendRoute(rt, res.Address, rMap, blockUnk, "route", blockIdx)
 		}
-	case "aws_route":
-		rtKey := b.resolveSingle(res.Address, res.Values, unk, "route_table_id", "", -1)
-		if rt := b.rtByKey[rtKey]; rt != nil {
-			b.appendRoute(rt, res.Address, res.Values, unk, "", -1)
+	case "aws_network_acl", "aws_default_network_acl":
+		nacl := b.snap.NetworkACLs[key]
+		if nacl == nil {
+			return
 		}
-	case "aws_route_table_association":
-		rtKey := b.resolveSingle(res.Address, res.Values, unk, "route_table_id", "", -1)
-		subKey := b.resolveSingle(res.Address, res.Values, unk, "subnet_id", "", -1)
-		if rt := b.rtByKey[rtKey]; rt != nil && subKey != "" {
-			rt.SubnetKeys = appendUnique(rt.SubnetKeys, subKey)
-		}
-	case "aws_main_route_table_association":
-		rtKey := b.resolveSingle(res.Address, res.Values, unk, "route_table_id", "", -1)
-		vpcKey := b.resolveSingle(res.Address, res.Values, unk, "vpc_id", "", -1)
-		if rt := b.rtByKey[rtKey]; rt != nil {
-			rt.IsMain = true
-			if rt.VPCKey == "" && vpcKey != "" {
-				rt.VPCKey = vpcKey
+		nacl.VPCKey = b.resolveSingle(res.Address, res.Values, unk, "vpc_id", "", -1)
+		if nacl.VPCKey == "" && res.Type == "aws_default_network_acl" {
+			if refKey := b.resolveSingle(res.Address, res.Values, unk, "default_network_acl_id", "", -1); refKey != "" {
+				if b.snap.VPCs[refKey] != nil {
+					nacl.VPCKey = refKey
+				}
 			}
 		}
+		for _, subKey := range b.resolveList(res.Address, res.Values, unk, "subnet_ids", "", -1) {
+			nacl.SubnetKeys = appendUnique(nacl.SubnetKeys, subKey)
+		}
+		for _, ing := range mapSliceVal(res.Values, "ingress") {
+			appendNACLRule(nacl, ing, "rule_no", "rule_number", "action", "rule_action", false)
+		}
+		for _, eg := range mapSliceVal(res.Values, "egress") {
+			appendNACLRule(nacl, eg, "rule_no", "rule_number", "action", "rule_action", true)
+		}
+	case "aws_ec2_managed_prefix_list", "aws_prefix_list":
+		pl := b.snap.ManagedPrefixLists[key]
+		if pl == nil {
+			return
+		}
+		for _, entry := range mapSliceVal(res.Values, "entry") {
+			if c := strVal(entry, "cidr"); c != "" {
+				pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+			}
+		}
+		for _, entry := range mapSliceVal(res.Values, "entries") {
+			if c := strVal(entry, "cidr"); c != "" {
+				pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+			}
+		}
+		for _, c := range strSliceVal(res.Values, "cidr_blocks") {
+			pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+		}
+	case "aws_lb", "aws_alb":
+		lb := b.snap.LoadBalancers[key]
+		if lb == nil {
+			return
+		}
+		lb.VPCKey = b.resolveSingle(res.Address, res.Values, unk, "vpc_id", "", -1)
+		for _, subKey := range b.resolveList(res.Address, res.Values, unk, "subnets", "", -1) {
+			lb.SubnetKeys = appendUnique(lb.SubnetKeys, subKey)
+		}
+		mappings := mapSliceOrObjectVal(res.Values, "subnet_mapping")
+		needsMappingFallback := len(mappings) == 0
+		for i, sm := range mappings {
+			smUnk := nestedUnknownMap(unk, "subnet_mapping", i)
+			if strVal(sm, "subnet_id") == "" || isUnknownAttr(smUnk, "subnet_id") {
+				needsMappingFallback = true
+			}
+			if subKey := b.resolveSinglePath(res.Address, sm, smUnk, []exprStep{{"subnet_mapping", i}}, "subnet_id"); subKey != "" {
+				lb.SubnetKeys = appendUnique(lb.SubnetKeys, subKey)
+			}
+		}
+		if needsMappingFallback && b.resolver != nil {
+			n := b.resolver.exprBlockCount(res.Address, nil, "subnet_mapping")
+			for i := 0; i < n; i++ {
+				if subKey := b.resolveSinglePath(res.Address, nil, map[string]any{"*": true}, []exprStep{{"subnet_mapping", i}}, "subnet_id"); subKey != "" {
+					lb.SubnetKeys = appendUnique(lb.SubnetKeys, subKey)
+				}
+			}
+		}
+		for _, sgKey := range b.resolveList(res.Address, res.Values, unk, "security_groups", "", -1) {
+			lb.SecurityGroupKeys = appendUnique(lb.SecurityGroupKeys, sgKey)
+		}
+	case "aws_lb_target_group", "aws_alb_target_group":
+		if tg := b.snap.TargetGroups[key]; tg != nil {
+			tg.VPCKey = b.resolveSingle(res.Address, res.Values, unk, "vpc_id", "", -1)
+		}
+	case "aws_lb_listener", "aws_alb_listener":
+		lbKey := b.resolveSingle(res.Address, res.Values, unk, "load_balancer_arn", "", -1)
+		lb := b.lbByKey[lbKey]
+		if lb == nil {
+			return
+		}
+		arn := strVal(res.Values, "arn")
+		id := strVal(res.Values, "id")
+		listener := model.LBListener{
+			LogicalKey:             key,
+			CloudID:                firstNonEmpty(arn, id),
+			Port:                   intVal(res.Values, "port"),
+			Protocol:               strings.ToUpper(strVal(res.Values, "protocol")),
+			DefaultTargetGroupKeys: b.extractLBActionTargetGroups(res.Address, res.Values, unk, "default_action"),
+		}
+		lb.Listeners = append(lb.Listeners, listener)
+		ref := lbListenerRef{lb: lb, idx: len(lb.Listeners) - 1}
+		registerAliases(b.listenerByKey, ref, key, arn, id, res.Address)
 	case "aws_security_group":
 		sg := b.snap.SecurityGroups[key]
 		if sg == nil {
@@ -620,23 +956,6 @@ func (b *snapshotBuilder) linkEntity(res rawResource) {
 				blockIdx = b.resolver.matchIngressBlockIndex(res.Address, ing, i)
 			}
 			b.appendSGRules(sg, res.Address, ing, blockUnk, "ingress", blockIdx, "protocol", "security_groups", false, "prefix_list_ids", "cidr_blocks", "ipv6_cidr_blocks")
-		}
-	case "aws_security_group_rule":
-		if !strings.EqualFold(strVal(res.Values, "type"), "ingress") {
-			return
-		}
-		sgKey := b.resolveSingle(res.Address, res.Values, unk, "security_group_id", "", -1)
-		if sg := b.sgByKey[sgKey]; sg != nil {
-			b.appendSGRules(sg, res.Address, res.Values, unk, "", -1, "protocol", "source_security_group_id", true, "prefix_list_ids", "cidr_blocks", "ipv6_cidr_blocks")
-		}
-	case "aws_vpc_security_group_ingress_rule":
-		sgKey := b.resolveSingle(res.Address, res.Values, unk, "security_group_id", "", -1)
-		if sg := b.sgByKey[sgKey]; sg != nil {
-			protoField := "ip_protocol"
-			if strVal(res.Values, protoField) == "" && strVal(res.Values, "protocol") != "" {
-				protoField = "protocol"
-			}
-			b.appendVpcSGIngressRule(sg, res.Address, res.Values, unk, protoField)
 		}
 	case "aws_db_subnet_group":
 		if grp := b.snap.DBSubnetGroups[key]; grp != nil {
@@ -665,6 +984,133 @@ func (b *snapshotBuilder) linkEntity(res rawResource) {
 		w.VPCKey = b.resolveSingle(res.Address, res.Values, unk, "vpc_id", "", -1)
 		w.DBSubnetGroupName = b.resolveSingle(res.Address, res.Values, unk, "db_subnet_group_name", "", -1)
 		w.AttachedSGKeys = b.resolveList(res.Address, res.Values, unk, "vpc_security_group_ids", "", -1)
+	case "aws_ecs_service":
+		w := b.snap.Workloads[key]
+		if w == nil {
+			return
+		}
+		w.ClusterName = b.resolveSingle(res.Address, res.Values, unk, "cluster", "", -1)
+		ncs := mapSliceOrObjectVal(res.Values, "network_configuration")
+		if len(ncs) > 0 {
+			for i, nc := range ncs {
+				ncUnk := nestedUnknownMap(unk, "network_configuration", i)
+				step := []exprStep{{"network_configuration", i}}
+				for _, subKey := range b.resolveListPath(res.Address, nc, ncUnk, step, "subnets") {
+					w.SubnetKeys = appendUnique(w.SubnetKeys, subKey)
+				}
+				for _, sgKey := range b.resolveListPath(res.Address, nc, ncUnk, step, "security_groups") {
+					w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgKey)
+				}
+				if !isExactUnknownAttr(ncUnk, "assign_public_ip") {
+					if ptr := boolPtrVal(nc, "assign_public_ip"); ptr != nil {
+						w.AssociatePublicIP = ptr
+					}
+				}
+			}
+		} else if b.resolver != nil {
+			n := b.resolver.exprBlockCount(res.Address, nil, "network_configuration")
+			for i := 0; i < n; i++ {
+				step := []exprStep{{"network_configuration", i}}
+				for _, subKey := range b.resolveListPath(res.Address, nil, map[string]any{"*": true}, step, "subnets") {
+					w.SubnetKeys = appendUnique(w.SubnetKeys, subKey)
+				}
+				for _, sgKey := range b.resolveListPath(res.Address, nil, map[string]any{"*": true}, step, "security_groups") {
+					w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgKey)
+				}
+				if blk := b.resolver.exprBlockAt(res.Address, nil, "network_configuration", i); blk != nil {
+					if v, ok := exprConstantBool(blk["assign_public_ip"]); ok {
+						val := v
+						w.AssociatePublicIP = &val
+					}
+				}
+			}
+		}
+		lbs := mapSliceOrObjectVal(res.Values, "load_balancer")
+		needsLBFallback := len(lbs) == 0
+		for i, lbBlk := range lbs {
+			lbUnk := nestedUnknownMap(unk, "load_balancer", i)
+			step := []exprStep{{"load_balancer", i}}
+			if strVal(lbBlk, "target_group_arn") == "" || isUnknownAttr(lbUnk, "target_group_arn") {
+				needsLBFallback = true
+			}
+			if tgKey := b.resolveSinglePath(res.Address, lbBlk, lbUnk, step, "target_group_arn"); tgKey != "" {
+				w.TargetGroupKeys = appendUnique(w.TargetGroupKeys, tgKey)
+			}
+			if p := intVal(lbBlk, "container_port"); p > 0 {
+				w.ContainerPorts = appendUniqueInt(w.ContainerPorts, p)
+			}
+		}
+		if needsLBFallback && b.resolver != nil {
+			n := b.resolver.exprBlockCount(res.Address, nil, "load_balancer")
+			for i := 0; i < n; i++ {
+				step := []exprStep{{"load_balancer", i}}
+				if tgKey := b.resolveSinglePath(res.Address, nil, map[string]any{"*": true}, step, "target_group_arn"); tgKey != "" {
+					w.TargetGroupKeys = appendUnique(w.TargetGroupKeys, tgKey)
+				}
+				if blk := b.resolver.exprBlockAt(res.Address, nil, "load_balancer", i); blk != nil {
+					if p := exprConstantInt(blk["container_port"]); p > 0 {
+						w.ContainerPorts = appendUniqueInt(w.ContainerPorts, p)
+					}
+				}
+			}
+		}
+	case "aws_eks_cluster":
+		w := b.snap.Workloads[key]
+		if w == nil {
+			return
+		}
+		vcs := mapSliceOrObjectVal(res.Values, "vpc_config")
+		if len(vcs) > 0 {
+			for i, vc := range vcs {
+				vcUnk := nestedUnknownMap(unk, "vpc_config", i)
+				step := []exprStep{{"vpc_config", i}}
+				if vpcKey := b.resolveSinglePath(res.Address, vc, vcUnk, step, "vpc_id"); vpcKey != "" {
+					w.VPCKey = vpcKey
+				}
+				for _, subKey := range b.resolveListPath(res.Address, vc, vcUnk, step, "subnet_ids") {
+					w.SubnetKeys = appendUnique(w.SubnetKeys, subKey)
+				}
+				for _, sgKey := range b.resolveListPath(res.Address, vc, vcUnk, step, "security_group_ids") {
+					w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgKey)
+				}
+				if clusterSG := b.resolveSinglePath(res.Address, vc, vcUnk, step, "cluster_security_group_id"); clusterSG != "" {
+					w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, clusterSG)
+				}
+				if !isExactUnknownAttr(vcUnk, "endpoint_public_access") {
+					if ptr := boolPtrVal(vc, "endpoint_public_access"); ptr != nil {
+						w.EndpointPublicAccess = *ptr
+					}
+				}
+				for _, c := range strSliceVal(vc, "public_access_cidrs") {
+					w.PublicAccessCIDRs = appendUnique(w.PublicAccessCIDRs, normalizeCIDROrRaw(c))
+				}
+			}
+		} else if b.resolver != nil {
+			n := b.resolver.exprBlockCount(res.Address, nil, "vpc_config")
+			for i := 0; i < n; i++ {
+				step := []exprStep{{"vpc_config", i}}
+				if vpcKey := b.resolveSinglePath(res.Address, nil, map[string]any{"*": true}, step, "vpc_id"); vpcKey != "" {
+					w.VPCKey = vpcKey
+				}
+				for _, subKey := range b.resolveListPath(res.Address, nil, map[string]any{"*": true}, step, "subnet_ids") {
+					w.SubnetKeys = appendUnique(w.SubnetKeys, subKey)
+				}
+				for _, sgKey := range b.resolveListPath(res.Address, nil, map[string]any{"*": true}, step, "security_group_ids") {
+					w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, sgKey)
+				}
+				if clusterSG := b.resolveSinglePath(res.Address, nil, map[string]any{"*": true}, step, "cluster_security_group_id"); clusterSG != "" {
+					w.AttachedSGKeys = appendUnique(w.AttachedSGKeys, clusterSG)
+				}
+				if blk := b.resolver.exprBlockAt(res.Address, nil, "vpc_config", i); blk != nil {
+					if v, ok := exprConstantBool(blk["endpoint_public_access"]); ok {
+						w.EndpointPublicAccess = v
+					}
+					for _, c := range exprConstantStringSlice(blk["public_access_cidrs"]) {
+						w.PublicAccessCIDRs = appendUnique(w.PublicAccessCIDRs, normalizeCIDROrRaw(c))
+					}
+				}
+			}
+		}
 	case "aws_eip":
 		if eip := b.snap.EIPs[key]; eip != nil {
 			if instKey := b.resolveSingle(res.Address, res.Values, unk, "instance", "", -1); instKey != "" {
@@ -673,6 +1119,103 @@ func (b *snapshotBuilder) linkEntity(res rawResource) {
 			if eniKey := b.resolveSingle(res.Address, res.Values, unk, "network_interface", "", -1); eniKey != "" {
 				eip.ENIKey = eniKey
 			}
+		}
+	}
+}
+
+func (b *snapshotBuilder) linkAssociationOrRule(res rawResource) {
+	unk := b.unknownByAddr[res.Address]
+
+	switch res.Type {
+	case "aws_route":
+		rtKey := b.resolveSingle(res.Address, res.Values, unk, "route_table_id", "", -1)
+		if rt := b.rtByKey[rtKey]; rt != nil {
+			b.appendRoute(rt, res.Address, res.Values, unk, "", -1)
+		}
+	case "aws_route_table_association":
+		rtKey := b.resolveSingle(res.Address, res.Values, unk, "route_table_id", "", -1)
+		subKey := b.resolveSingle(res.Address, res.Values, unk, "subnet_id", "", -1)
+		if rt := b.rtByKey[rtKey]; rt != nil && subKey != "" {
+			rt.SubnetKeys = appendUnique(rt.SubnetKeys, subKey)
+		}
+	case "aws_main_route_table_association":
+		rtKey := b.resolveSingle(res.Address, res.Values, unk, "route_table_id", "", -1)
+		vpcKey := b.resolveSingle(res.Address, res.Values, unk, "vpc_id", "", -1)
+		if rt := b.rtByKey[rtKey]; rt != nil {
+			rt.IsMain = true
+			if rt.VPCKey == "" && vpcKey != "" {
+				rt.VPCKey = vpcKey
+			}
+		}
+	case "aws_network_acl_rule":
+		naclKey := b.resolveSingle(res.Address, res.Values, unk, "network_acl_id", "", -1)
+		if nacl := b.naclByKey[naclKey]; nacl != nil {
+			appendNACLRule(nacl, res.Values, "rule_number", "rule_no", "rule_action", "action", boolVal(res.Values, "egress"))
+		}
+	case "aws_network_acl_association":
+		naclKey := b.resolveSingle(res.Address, res.Values, unk, "network_acl_id", "", -1)
+		subKey := b.resolveSingle(res.Address, res.Values, unk, "subnet_id", "", -1)
+		if nacl := b.naclByKey[naclKey]; nacl != nil && subKey != "" {
+			nacl.SubnetKeys = appendUnique(nacl.SubnetKeys, subKey)
+		}
+	case "aws_ec2_managed_prefix_list_entry":
+		plKey := b.resolveSingle(res.Address, res.Values, unk, "prefix_list_id", "", -1)
+		if pl := b.plByKey[plKey]; pl != nil {
+			if c := strVal(res.Values, "cidr"); c != "" {
+				pl.CIDRs = appendUnique(pl.CIDRs, normalizeCIDROrRaw(c))
+			}
+		}
+	case "aws_security_group_rule":
+		if !strings.EqualFold(strVal(res.Values, "type"), "ingress") {
+			return
+		}
+		sgKey := b.resolveSingle(res.Address, res.Values, unk, "security_group_id", "", -1)
+		if sg := b.sgByKey[sgKey]; sg != nil {
+			b.appendSGRules(sg, res.Address, res.Values, unk, "", -1, "protocol", "source_security_group_id", true, "prefix_list_ids", "cidr_blocks", "ipv6_cidr_blocks")
+		}
+	case "aws_vpc_security_group_ingress_rule":
+		sgKey := b.resolveSingle(res.Address, res.Values, unk, "security_group_id", "", -1)
+		if sg := b.sgByKey[sgKey]; sg != nil {
+			protoField := "ip_protocol"
+			if strVal(res.Values, protoField) == "" && strVal(res.Values, "protocol") != "" {
+				protoField = "protocol"
+			}
+			b.appendVpcSGIngressRule(sg, res.Address, res.Values, unk, protoField)
+		}
+	case "aws_lb_target_group_attachment", "aws_alb_target_group_attachment":
+		tgKey := b.resolveSingle(res.Address, res.Values, unk, "target_group_arn", "", -1)
+		tg := b.tgByKey[tgKey]
+		if tg == nil {
+			return
+		}
+		targetID := b.resolveSingle(res.Address, res.Values, unk, "target_id", "", -1)
+		if targetID == "" {
+			return
+		}
+		target := model.LBTarget{
+			ID:   targetID,
+			Port: intVal(res.Values, "port"),
+		}
+		if !slices.Contains(tg.Targets, target) {
+			tg.Targets = append(tg.Targets, target)
+		}
+	case "aws_lb_listener_rule", "aws_alb_listener_rule":
+		listenerKey := b.resolveSingle(res.Address, res.Values, unk, "listener_arn", "", -1)
+		ref, ok := b.listenerByKey[listenerKey]
+		if !ok || ref.lb == nil || ref.idx < 0 || ref.idx >= len(ref.lb.Listeners) {
+			return
+		}
+		for _, tgKey := range b.extractLBActionTargetGroups(res.Address, res.Values, unk, "action") {
+			ref.lb.Listeners[ref.idx].RuleTargetGroupKeys = appendUnique(ref.lb.Listeners[ref.idx].RuleTargetGroupKeys, tgKey)
+		}
+	case "aws_eks_node_group":
+		clusterKey := b.resolveSingle(res.Address, res.Values, unk, "cluster_name", "", -1)
+		cluster := b.eksByKey[clusterKey]
+		if cluster == nil {
+			return
+		}
+		for _, subKey := range b.resolveList(res.Address, res.Values, unk, "subnet_ids", "", -1) {
+			cluster.SubnetKeys = appendUnique(cluster.SubnetKeys, subKey)
 		}
 	case "aws_eip_association":
 		allocID := b.resolveSingle(res.Address, res.Values, unk, "allocation_id", "", -1)
@@ -715,6 +1258,138 @@ func (b *snapshotBuilder) linkEntity(res rawResource) {
 			eip.PublicIP = pubIP
 		}
 	}
+}
+
+func (b *snapshotBuilder) extractLBActionTargetGroups(addr string, vals, unk map[string]any, blockName string) []string {
+	var out []string
+	actions := mapSliceOrObjectVal(vals, blockName)
+	if len(actions) > 0 {
+		for i, act := range actions {
+			actUnk := nestedUnknownMap(unk, blockName, i)
+			actStep := []exprStep{{blockName, i}}
+			if tgKey := b.resolveSinglePath(addr, act, actUnk, actStep, "target_group_arn"); tgKey != "" {
+				out = appendUnique(out, tgKey)
+			}
+			fwds := mapSliceOrObjectVal(act, "forward")
+			if len(fwds) > 0 {
+				for j, fwd := range fwds {
+					fwdUnk := nestedUnknownMap(actUnk, "forward", j)
+					fwdStep := []exprStep{{blockName, i}, {"forward", j}}
+					tgs := mapSliceOrObjectVal(fwd, "target_group")
+					needsTGFallback := len(tgs) == 0 || isUnknownAttr(fwdUnk, "target_group")
+					for k, tgBlk := range tgs {
+						tgUnk := nestedUnknownMap(fwdUnk, "target_group", k)
+						if strVal(tgBlk, "arn") == "" || isUnknownAttr(tgUnk, "arn") {
+							needsTGFallback = true
+						}
+						tgStep := []exprStep{{blockName, i}, {"forward", j}, {"target_group", k}}
+						if tgKey := b.resolveSinglePath(addr, tgBlk, tgUnk, tgStep, "arn"); tgKey != "" {
+							out = appendUnique(out, tgKey)
+						}
+					}
+					if needsTGFallback && b.resolver != nil {
+						n := b.resolver.exprBlockCount(addr, fwdStep, "target_group")
+						for k := 0; k < n; k++ {
+							tgStep := []exprStep{{blockName, i}, {"forward", j}, {"target_group", k}}
+							if tgKey := b.resolveSinglePath(addr, nil, map[string]any{"*": true}, tgStep, "arn"); tgKey != "" {
+								out = appendUnique(out, tgKey)
+							}
+						}
+					}
+				}
+			} else if b.resolver != nil {
+				fwdCount := b.resolver.exprBlockCount(addr, actStep, "forward")
+				for j := 0; j < fwdCount; j++ {
+					fwdStep := []exprStep{{blockName, i}, {"forward", j}}
+					tgCount := b.resolver.exprBlockCount(addr, fwdStep, "target_group")
+					for k := 0; k < tgCount; k++ {
+						tgStep := []exprStep{{blockName, i}, {"forward", j}, {"target_group", k}}
+						if tgKey := b.resolveSinglePath(addr, nil, map[string]any{"*": true}, tgStep, "arn"); tgKey != "" {
+							out = appendUnique(out, tgKey)
+						}
+					}
+				}
+			}
+		}
+		return out
+	}
+
+	if b.resolver == nil {
+		return out
+	}
+	actCount := b.resolver.exprBlockCount(addr, nil, blockName)
+	for i := 0; i < actCount; i++ {
+		actStep := []exprStep{{blockName, i}}
+		if tgKey := b.resolveSinglePath(addr, nil, map[string]any{"*": true}, actStep, "target_group_arn"); tgKey != "" {
+			out = appendUnique(out, tgKey)
+		}
+		fwdCount := b.resolver.exprBlockCount(addr, actStep, "forward")
+		for j := 0; j < fwdCount; j++ {
+			fwdStep := []exprStep{{blockName, i}, {"forward", j}}
+			tgCount := b.resolver.exprBlockCount(addr, fwdStep, "target_group")
+			for k := 0; k < tgCount; k++ {
+				tgStep := []exprStep{{blockName, i}, {"forward", j}, {"target_group", k}}
+				if tgKey := b.resolveSinglePath(addr, nil, map[string]any{"*": true}, tgStep, "arn"); tgKey != "" {
+					out = appendUnique(out, tgKey)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func appendNACLRule(nacl *model.NetworkACL, vals map[string]any, ruleNoField, fallbackRuleNoField, actionField, fallbackActionField string, egress bool) {
+	ruleNo := intVal(vals, ruleNoField)
+	if ruleNo == 0 && fallbackRuleNoField != "" {
+		ruleNo = intVal(vals, fallbackRuleNoField)
+	}
+	proto, fromPort, toPort := normalizeRulePorts(strOrNumVal(vals, "protocol"), vals)
+	action := strings.ToLower(firstNonEmpty(strVal(vals, actionField), strVal(vals, fallbackActionField)))
+
+	for _, rawCIDR := range []string{strVal(vals, "cidr_block"), strVal(vals, "ipv6_cidr_block")} {
+		if rawCIDR == "" {
+			continue
+		}
+		rule := model.NACLRule{
+			RuleNumber: ruleNo,
+			Protocol:   proto,
+			FromPort:   fromPort,
+			ToPort:     toPort,
+			CIDR:       normalizeCIDROrRaw(rawCIDR),
+			Action:     action,
+			Egress:     egress,
+		}
+		if egress {
+			if !slices.Contains(nacl.EgressRules, rule) {
+				nacl.EgressRules = append(nacl.EgressRules, rule)
+			}
+		} else {
+			if !slices.Contains(nacl.IngressRules, rule) {
+				nacl.IngressRules = append(nacl.IngressRules, rule)
+			}
+		}
+	}
+}
+
+func sortNACLRules(rules []model.NACLRule) {
+	slices.SortFunc(rules, func(a, b model.NACLRule) int {
+		if c := cmp.Compare(a.RuleNumber, b.RuleNumber); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.CIDR, b.CIDR); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Protocol, b.Protocol); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.FromPort, b.FromPort); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ToPort, b.ToPort); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Action, b.Action)
+	})
 }
 
 func (b *snapshotBuilder) appendRoute(rt *model.RouteTable, addr string, vals, unk map[string]any, blockName string, blockIdx int) {
@@ -804,7 +1479,7 @@ func (b *snapshotBuilder) appendSGRules(
 			addRule("source_sg", refSG)
 		}
 	}
-	for _, pl := range strSliceVal(vals, plField) {
+	for _, pl := range b.resolveList(addr, vals, unk, plField, blockName, blockIdx) {
 		addRule("prefix_list", pl)
 	}
 
@@ -840,12 +1515,25 @@ func (b *snapshotBuilder) appendVpcSGIngressRule(sg *model.SecurityGroup, addr s
 	if refSG := b.resolveSingle(addr, vals, unk, "referenced_security_group_id", "", -1); refSG != "" {
 		add("source_sg", refSG)
 	}
-	if pl := strVal(vals, "prefix_list_id"); pl != "" {
+	if pl := b.resolveSingle(addr, vals, unk, "prefix_list_id", "", -1); pl != "" {
 		add("prefix_list", pl)
 	}
 }
 
+type exprStep struct {
+	block string
+	idx   int
+}
+
 func (b *snapshotBuilder) resolveSingle(addr string, vals, unk map[string]any, field, blockName string, blockIdx int) string {
+	var path []exprStep
+	if blockName != "" {
+		path = []exprStep{{blockName, blockIdx}}
+	}
+	return b.resolveSinglePath(addr, vals, unk, path, field)
+}
+
+func (b *snapshotBuilder) resolveSinglePath(addr string, vals, unk map[string]any, path []exprStep, field string) string {
 	val := strVal(vals, field)
 	if val != "" && !isUnknownAttr(unk, field) {
 		return val
@@ -853,7 +1541,7 @@ func (b *snapshotBuilder) resolveSingle(addr string, vals, unk map[string]any, f
 	if b.resolver == nil {
 		return val
 	}
-	refs := b.resolver.resolveRefs(addr, blockName, blockIdx, field, false)
+	refs := b.resolver.resolveRefsPath(addr, path, field, false)
 	if len(refs) == 0 {
 		return val
 	}
@@ -861,6 +1549,14 @@ func (b *snapshotBuilder) resolveSingle(addr string, vals, unk map[string]any, f
 }
 
 func (b *snapshotBuilder) resolveList(addr string, vals, unk map[string]any, field, blockName string, blockIdx int) []string {
+	var path []exprStep
+	if blockName != "" {
+		path = []exprStep{{blockName, blockIdx}}
+	}
+	return b.resolveListPath(addr, vals, unk, path, field)
+}
+
+func (b *snapshotBuilder) resolveListPath(addr string, vals, unk map[string]any, path []exprStep, field string) []string {
 	var out []string
 	for _, s := range strSliceVal(vals, field) {
 		out = appendUnique(out, s)
@@ -873,7 +1569,7 @@ func (b *snapshotBuilder) resolveList(addr string, vals, unk map[string]any, fie
 	if b.resolver == nil {
 		return out
 	}
-	for _, refAddr := range b.resolver.resolveRefs(addr, blockName, blockIdx, field, true) {
+	for _, refAddr := range b.resolver.resolveRefsPath(addr, path, field, true) {
 		out = appendUnique(out, b.addressToKey(refAddr))
 	}
 	return out
@@ -956,18 +1652,46 @@ func (r *configResolver) lookupResource(addr string) (*rawConfigResource, string
 	return nil, "", nil
 }
 
-func (r *configResolver) resolveRefs(addr, blockName string, blockIdx int, field string, multi bool) []string {
+func (r *configResolver) resolveRefsPath(addr string, path []exprStep, field string, multi bool) []string {
 	res, modPrefix, frames := r.lookupResource(addr)
 	if res == nil || res.Expressions == nil {
 		return nil
 	}
-	expr := lookupExpression(res.Expressions, blockName, blockIdx, field)
+	expr := lookupExpressionPath(res.Expressions, path, field)
 	if expr == nil {
 		return nil
 	}
 	_, _, relAddr := splitModuleAndResource(addr)
 	_, selfIdx := splitTrailingIndex(relAddr)
 	return r.resolveExpr(expr, modPrefix, frames, selfIdx, multi, 0)
+}
+
+func (r *configResolver) exprBlockCount(addr string, path []exprStep, blockName string) int {
+	res, _, _ := r.lookupResource(addr)
+	if res == nil || res.Expressions == nil {
+		return 0
+	}
+	cur := traverseExprPath(res.Expressions, path)
+	if cur == nil {
+		return 0
+	}
+	return len(exprBlocks(cur[blockName]))
+}
+
+func (r *configResolver) exprBlockAt(addr string, path []exprStep, blockName string, idx int) map[string]any {
+	res, _, _ := r.lookupResource(addr)
+	if res == nil || res.Expressions == nil {
+		return nil
+	}
+	cur := traverseExprPath(res.Expressions, path)
+	if cur == nil {
+		return nil
+	}
+	blocks := exprBlocks(cur[blockName])
+	if idx < 0 || idx >= len(blocks) {
+		return nil
+	}
+	return blocks[idx]
 }
 
 func (r *configResolver) matchRouteBlockIndex(addr string, vals map[string]any, fallback int) int {
@@ -1080,10 +1804,7 @@ func (r *configResolver) resolveExpr(expr map[string]any, modPrefix string, fram
 			continue
 		}
 		segs := splitAddressSegments(ref)
-		if len(segs) == 0 {
-			continue
-		}
-		if _, skip := ignoredRefs[segs[0]]; skip {
+		if isIgnoredRefSegments(segs) {
 			continue
 		}
 		if segs[0] == "var" && len(segs) >= 2 && len(frames) > 0 {
@@ -1190,6 +1911,19 @@ func (r *configResolver) expandRef(baseAddr, selfIdx string, multi, isSplat bool
 	return []string{matches[0]}
 }
 
+func isIgnoredRefSegments(segs []string) bool {
+	if len(segs) == 0 {
+		return true
+	}
+	if _, skip := ignoredRefs[segs[0]]; skip {
+		return true
+	}
+	if segs[0] == "data" {
+		return len(segs) < 3 || !isSupportedDataResource(segs[1])
+	}
+	return false
+}
+
 func parseResourceRef(ref, modPrefix string) (target string, isSplat, isConcrete bool) {
 	segs := splitAddressSegments(ref)
 	if len(segs) < 2 {
@@ -1205,14 +1939,20 @@ func parseResourceRef(ref, modPrefix string) (target string, isSplat, isConcrete
 		i += 2
 	}
 	rest := segs[i:]
-	if len(rest) < 2 {
+	if len(rest) < 2 || isIgnoredRefSegments(rest) {
 		return "", false, false
 	}
-	if _, skip := ignoredRefs[rest[0]]; skip {
-		return "", false, false
+	var resType, rawName string
+	if rest[0] == "data" {
+		if len(rest) < 3 || !isSupportedDataResource(rest[1]) {
+			return "", false, false
+		}
+		resType = "data." + rest[1]
+		rawName = rest[2]
+	} else {
+		resType = rest[0]
+		rawName = rest[1]
 	}
-	resType := rest[0]
-	rawName := rest[1]
 	baseName, idx := splitTrailingIndex(rawName)
 	fullPrefix := strings.Join(prefixParts, ".")
 	switch {
@@ -1225,20 +1965,44 @@ func parseResourceRef(ref, modPrefix string) (target string, isSplat, isConcrete
 	}
 }
 
-func lookupExpression(exprs map[string]any, blockName string, blockIdx int, field string) map[string]any {
-	if blockName == "" {
-		expr, _ := exprs[field].(map[string]any)
-		return expr
-	}
-	blocks, ok := exprs[blockName].([]any)
-	if !ok || blockIdx < 0 || blockIdx >= len(blocks) {
+func exprBlocks(raw any) []map[string]any {
+	switch v := raw.(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, elem := range v {
+			if m, ok := elem.(map[string]any); ok {
+				out = append(out, m)
+			}
+		}
+		return out
+	case map[string]any:
+		return []map[string]any{v}
+	default:
 		return nil
 	}
-	blk, ok := blocks[blockIdx].(map[string]any)
-	if !ok {
+}
+
+func traverseExprPath(exprs map[string]any, path []exprStep) map[string]any {
+	cur := exprs
+	for _, step := range path {
+		if cur == nil {
+			return nil
+		}
+		blocks := exprBlocks(cur[step.block])
+		if step.idx < 0 || step.idx >= len(blocks) {
+			return nil
+		}
+		cur = blocks[step.idx]
+	}
+	return cur
+}
+
+func lookupExpressionPath(exprs map[string]any, path []exprStep, field string) map[string]any {
+	cur := traverseExprPath(exprs, path)
+	if cur == nil {
 		return nil
 	}
-	expr, _ := blk[field].(map[string]any)
+	expr, _ := cur[field].(map[string]any)
 	return expr
 }
 
@@ -1372,6 +2136,13 @@ func isUnknownAttr(unk map[string]any, field string) bool {
 	if unk == nil {
 		return false
 	}
+	return hasAnyUnknown(unk[field]) || hasAnyUnknown(unk["*"])
+}
+
+func isExactUnknownAttr(unk map[string]any, field string) bool {
+	if unk == nil {
+		return false
+	}
 	return hasAnyUnknown(unk[field])
 }
 
@@ -1399,17 +2170,21 @@ func nestedUnknownMap(unk map[string]any, blockName string, idx int) map[string]
 	if unk == nil {
 		return nil
 	}
+	if all, ok := unk["*"].(bool); ok && all {
+		return map[string]any{"*": true}
+	}
 	if all, ok := unk[blockName].(bool); ok && all {
-		return map[string]any{
-			"gateway_id":             true,
-			"egress_only_gateway_id": true,
-			"nat_gateway_id":         true,
-			"security_groups":        true,
-		}
+		return map[string]any{"*": true}
+	}
+	if m, ok := unk[blockName].(map[string]any); ok {
+		return m
 	}
 	arr, ok := unk[blockName].([]any)
 	if !ok || idx < 0 || idx >= len(arr) {
 		return nil
+	}
+	if all, ok := arr[idx].(bool); ok && all {
+		return map[string]any{"*": true}
 	}
 	m, _ := arr[idx].(map[string]any)
 	return m
@@ -1432,12 +2207,47 @@ func exprConstantInt(raw any) int {
 	return intVal(m, "constant_value")
 }
 
+func exprConstantBool(raw any) (bool, bool) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false, false
+	}
+	b, ok := m["constant_value"].(bool)
+	return b, ok
+}
+
+func exprConstantStringSlice(raw any) []string {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return nil
+	}
+	return strSliceVal(m, "constant_value")
+}
+
 func strVal(m map[string]any, key string) string {
 	if m == nil {
 		return ""
 	}
 	s, _ := m[key].(string)
 	return strings.TrimSpace(s)
+}
+
+func strOrNumVal(m map[string]any, key string) string {
+	if m == nil {
+		return ""
+	}
+	switch v := m[key].(type) {
+	case string:
+		return strings.TrimSpace(v)
+	case float64:
+		return strconv.FormatInt(int64(v), 10)
+	case int:
+		return strconv.Itoa(v)
+	case int64:
+		return strconv.FormatInt(v, 10)
+	default:
+		return ""
+	}
 }
 
 func boolVal(m map[string]any, key string) bool {
@@ -1532,6 +2342,26 @@ func mapSliceVal(m map[string]any, key string) []map[string]any {
 	return out
 }
 
+func mapSliceOrObjectVal(m map[string]any, key string) []map[string]any {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, elem := range v {
+			if sub, ok := elem.(map[string]any); ok {
+				out = append(out, sub)
+			}
+		}
+		return out
+	case map[string]any:
+		return []map[string]any{v}
+	default:
+		return nil
+	}
+}
+
 func registerAliases[T any](index map[string]T, val T, keys ...string) {
 	for _, k := range keys {
 		trimmed := strings.TrimSpace(k)
@@ -1544,6 +2374,13 @@ func registerAliases[T any](index map[string]T, val T, keys ...string) {
 func appendUnique(slice []string, item string) []string {
 	item = strings.TrimSpace(item)
 	if item == "" || slices.Contains(slice, item) {
+		return slice
+	}
+	return append(slice, item)
+}
+
+func appendUniqueInt(slice []int, item int) []int {
+	if slices.Contains(slice, item) {
 		return slice
 	}
 	return append(slice, item)

@@ -1422,3 +1422,522 @@ func TestTTNET004_UnusedRuleOverlappingAndYoungFlowLog(t *testing.T) {
 		}
 	})
 }
+
+func TestV020_NACLMitigation(t *testing.T) {
+	t.Run("NACL denying tcp/5432 suppresses TT-NET-001 and emits NACL-mitigated TT-NET-002 while allowing tcp/22", func(t *testing.T) {
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.NetworkACLs["nacl-pub"] = &model.NetworkACL{
+			LogicalKey:  "nacl-pub",
+			CloudID:     "acl-pub",
+			VPCKey:      "vpc-1",
+			SubnetKeys:  []string{"sub-pub"},
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.NACLRule{
+				{RuleNumber: 50, Protocol: "tcp", FromPort: 5432, ToPort: 5432, CIDR: "0.0.0.0/0", Action: "deny"},
+				{RuleNumber: 100, Protocol: "all", FromPort: 0, ToPort: 65535, CIDR: "0.0.0.0/0", Action: "allow"},
+			},
+			EgressRules: []model.NACLRule{
+				{RuleNumber: 100, Protocol: "all", FromPort: 0, ToPort: 65535, CIDR: "0.0.0.0/0", Action: "allow", Egress: true},
+			},
+		}
+		live.SecurityGroups["sg-pub"] = &model.SecurityGroup{
+			LogicalKey:       "sg-pub",
+			CloudID:          "sg-pub",
+			TerraformAddress: "aws_security_group.pub",
+			VPCKey:           "vpc-1",
+			OriginLayer:      model.LayerLive,
+			IngressRules: []model.IngressRule{
+				{SGKey: "sg-pub", Protocol: "tcp", FromPort: 5432, ToPort: 5432, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+				{SGKey: "sg-pub", Protocol: "tcp", FromPort: 22, ToPort: 22, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+			},
+		}
+		live.Workloads["i-pub"] = &model.Workload{
+			LogicalKey:       "i-pub",
+			CloudID:          "i-pub",
+			TerraformAddress: "aws_instance.pub",
+			Kind:             "ec2",
+			VPCKey:           "vpc-1",
+			SubnetKeys:       []string{"sub-pub"},
+			AttachedSGKeys:   []string{"sg-pub"},
+			PublicIP:         "198.51.100.10",
+			OriginLayer:      model.LayerLive,
+		}
+
+		ctx := &EvalContext{Live: live}
+		res1, f1 := NewTTNET001().Evaluate(ctx)
+		if res1.Status != model.CheckCompleted || len(f1) != 1 {
+			t.Fatalf("expected 1 TT-NET-001 finding (tcp/22 only), got res=%+v findings=%+v", res1, f1)
+		}
+		if f1[0].MatchProtocol != "tcp" || f1[0].MatchPort != 22 || f1[0].Severity != model.SeverityHigh {
+			t.Fatalf("unexpected TT-NET-001 finding: %+v", f1[0])
+		}
+
+		res2, f2 := NewTTNET002().Evaluate(ctx)
+		if res2.Status != model.CheckCompleted || len(f2) != 1 {
+			t.Fatalf("expected 1 NACL-mitigated TT-NET-002 finding (tcp/5432 only), got res=%+v findings=%+v", res2, f2)
+		}
+		if f2[0].MatchRuleKey != "tcp:5432-5432:cidr_v4:0.0.0.0/0" || f2[0].Severity != model.SeverityLow {
+			t.Fatalf("unexpected TT-NET-002 finding: %+v", f2[0])
+		}
+		if !strings.Contains(f2[0].Evidence.Live, "mitigated by NACL nacl-pub") {
+			t.Fatalf("expected NACL mitigation note in TT-NET-002 live evidence, got %q", f2[0].Evidence.Live)
+		}
+	})
+
+	t.Run("NACL denying wildcard rule suppresses TT-NET-001 and emits NACL-mitigated TT-NET-002", func(t *testing.T) {
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.NetworkACLs["nacl-deny"] = &model.NetworkACL{
+			LogicalKey:  "nacl-deny",
+			CloudID:     "acl-deny",
+			VPCKey:      "vpc-1",
+			SubnetKeys:  []string{"sub-pub"},
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.NACLRule{
+				{RuleNumber: 100, Protocol: "tcp", FromPort: 443, ToPort: 443, CIDR: "0.0.0.0/0", Action: "allow"},
+			},
+			EgressRules: []model.NACLRule{
+				{RuleNumber: 100, Protocol: "all", FromPort: 0, ToPort: 65535, CIDR: "0.0.0.0/0", Action: "allow", Egress: true},
+			},
+		}
+		live.SecurityGroups["sg-wc"] = &model.SecurityGroup{
+			LogicalKey:  "sg-wc",
+			CloudID:     "sg-wc",
+			VPCKey:      "vpc-1",
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.IngressRule{
+				{SGKey: "sg-wc", Protocol: "tcp", FromPort: 0, ToPort: 65535, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+			},
+		}
+		live.Workloads["i-pub"] = &model.Workload{
+			LogicalKey:     "i-pub",
+			CloudID:        "i-pub",
+			Kind:           "ec2",
+			VPCKey:         "vpc-1",
+			SubnetKeys:     []string{"sub-pub"},
+			AttachedSGKeys: []string{"sg-wc"},
+			PublicIP:       "198.51.100.11",
+			OriginLayer:    model.LayerLive,
+		}
+
+		ctx := &EvalContext{Live: live}
+		_, f1 := NewTTNET001().Evaluate(ctx)
+		if len(f1) != 0 {
+			t.Fatalf("expected 0 TT-NET-001 findings when NACL allows only 443, got %+v", f1)
+		}
+		_, f2 := NewTTNET002().Evaluate(ctx)
+		if len(f2) != 1 || !strings.Contains(f2[0].Evidence.Live, "mitigated by NACL nacl-deny") {
+			t.Fatalf("expected 1 NACL-mitigated TT-NET-002 finding, got %+v", f2)
+		}
+	})
+}
+
+func TestV020_ManagedPrefixListExpansion(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	oldCreated := now.Add(-30 * 24 * time.Hour)
+	window7d := model.TimeWindow{Start: now.Add(-7 * 24 * time.Hour), End: now}
+
+	t.Run("public CIDR from Managed Prefix List triggers TT-NET-001 with via prefix list evidence", func(t *testing.T) {
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.ManagedPrefixLists["pl-partner"] = &model.ManagedPrefixList{
+			LogicalKey:    "pl-partner",
+			CloudID:       "pl-0abc1234",
+			Name:          "partner-cidrs",
+			AddressFamily: "IPv4",
+			CIDRs:         []string{"10.20.0.0/16", "198.51.100.0/24"},
+			OriginLayer:   model.LayerLive,
+		}
+		live.SecurityGroups["sg-db"] = &model.SecurityGroup{
+			LogicalKey:       "sg-db",
+			CloudID:          "sg-db",
+			TerraformAddress: "aws_security_group.db",
+			VPCKey:           "vpc-1",
+			OriginLayer:      model.LayerLive,
+			IngressRules: []model.IngressRule{{
+				SGKey:           "sg-db",
+				Protocol:        "tcp",
+				FromPort:        5432,
+				ToPort:          5432,
+				TargetType:      "prefix_list",
+				CanonicalTarget: "pl-0abc1234",
+				OriginLayer:     model.LayerLive,
+			}},
+		}
+		live.Workloads["i-db"] = &model.Workload{
+			LogicalKey:       "i-db",
+			CloudID:          "i-db",
+			TerraformAddress: "aws_instance.db",
+			Kind:             "ec2",
+			VPCKey:           "vpc-1",
+			SubnetKeys:       []string{"sub-pub"},
+			AttachedSGKeys:   []string{"sg-db"},
+			PublicIP:         "203.0.113.50",
+			OriginLayer:      model.LayerLive,
+		}
+
+		res, findings := NewTTNET001().Evaluate(&EvalContext{Live: live})
+		if res.Status != model.CheckCompleted || len(findings) != 1 {
+			t.Fatalf("expected 1 TT-NET-001 finding, got res=%+v findings=%+v", res, findings)
+		}
+		f := findings[0]
+		if f.Severity != model.SeverityCritical || f.MatchPort != 5432 || f.MatchProtocol != "tcp" {
+			t.Fatalf("unexpected finding: %+v", f)
+		}
+		if !strings.Contains(f.Evidence.Live, "via prefix list pl-0abc1234") {
+			t.Fatalf("expected prefix list provenance in live evidence, got %q", f.Evidence.Live)
+		}
+	})
+
+	t.Run("broad CIDR from Managed Prefix List triggers TT-NET-004 when unused", func(t *testing.T) {
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.ManagedPrefixLists["pl-broad"] = &model.ManagedPrefixList{
+			LogicalKey:    "pl-broad",
+			CloudID:       "pl-broad999",
+			Name:          "broad-corp",
+			AddressFamily: "IPv4",
+			CIDRs:         []string{"10.0.0.0/8"},
+			OriginLayer:   model.LayerLive,
+		}
+		live.SecurityGroups["sg-app"] = &model.SecurityGroup{
+			LogicalKey:       "sg-app",
+			CloudID:          "sg-app",
+			TerraformAddress: "aws_security_group.app",
+			VPCKey:           "vpc-1",
+			OriginLayer:      model.LayerLive,
+			IngressRules: []model.IngressRule{{
+				SGKey:           "sg-app",
+				Protocol:        "tcp",
+				FromPort:        5432,
+				ToPort:          5432,
+				TargetType:      "prefix_list",
+				CanonicalTarget: "pl-broad999",
+				OriginLayer:     model.LayerLive,
+			}},
+		}
+		live.Workloads["i-app"] = &model.Workload{
+			LogicalKey:         "i-app",
+			CloudID:            "i-app",
+			Kind:               "ec2",
+			VPCKey:             "vpc-1",
+			SubnetKeys:         []string{"sub-priv"},
+			AttachedSGKeys:     []string{"sg-app"},
+			ENIMatchConfidence: "exact",
+			ResolvedENIs:       []model.ENI{{ID: "eni-app-1", SubnetID: "sub-priv"}},
+			OriginLayer:        model.LayerLive,
+		}
+		rt := &model.RuntimeEvidence{
+			SchemaVersion: "v1",
+			Window:        window7d,
+			FlowLogCoverage: []model.FlowLogCoverage{{
+				ResourceID:   "vpc-1",
+				ResourceType: "vpc",
+				Active:       true,
+				TrafficType:  "ALL",
+				CreatedAt:    &oldCreated,
+			}},
+		}
+
+		res, findings := NewTTNET004().Evaluate(&EvalContext{Live: live, Runtime: rt})
+		if res.Status != model.CheckCompleted || len(findings) != 1 {
+			t.Fatalf("expected 1 TT-NET-004 finding for unused broad prefix list CIDR, got res=%+v findings=%+v", res, findings)
+		}
+		f := findings[0]
+		if f.VerificationStatus != model.VerificationConfirmed || f.MatchRuleKey != "tcp:5432-5432:cidr_v4:10.0.0.0/8" {
+			t.Fatalf("unexpected finding: %+v", f)
+		}
+		if !strings.Contains(f.Evidence.Live, "via prefix list pl-broad999") {
+			t.Fatalf("expected prefix list provenance in TT-NET-004 evidence, got %q", f.Evidence.Live)
+		}
+	})
+}
+
+func TestV020_LoadBalancerAndEKSExposure(t *testing.T) {
+	t.Run("internet-facing ALB exposing private ECS service on sensitive port triggers TT-NET-001 with LB hop evidence", func(t *testing.T) {
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.SecurityGroups["sg-alb"] = &model.SecurityGroup{
+			LogicalKey:  "sg-alb",
+			CloudID:     "sg-alb",
+			VPCKey:      "vpc-1",
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.IngressRule{{
+				SGKey:           "sg-alb",
+				Protocol:        "tcp",
+				FromPort:        443,
+				ToPort:          443,
+				TargetType:      "cidr_v4",
+				CanonicalTarget: "0.0.0.0/0",
+				OriginLayer:     model.LayerLive,
+			}},
+		}
+		live.SecurityGroups["sg-ecs"] = &model.SecurityGroup{
+			LogicalKey:  "sg-ecs",
+			CloudID:     "sg-ecs",
+			VPCKey:      "vpc-1",
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.IngressRule{{
+				SGKey:           "sg-ecs",
+				Protocol:        "tcp",
+				FromPort:        9200,
+				ToPort:          9200,
+				TargetType:      "source_sg",
+				CanonicalTarget: "sg-alb",
+				OriginLayer:     model.LayerLive,
+			}},
+		}
+		live.TargetGroups["tg-es"] = &model.TargetGroup{
+			LogicalKey:  "tg-es",
+			CloudID:     "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/es/1",
+			Name:        "es-tg",
+			VPCKey:      "vpc-1",
+			Port:        9200,
+			Protocol:    "HTTP",
+			TargetType:  "ip",
+			OriginLayer: model.LayerLive,
+		}
+		live.LoadBalancers["alb-prod"] = &model.LoadBalancer{
+			LogicalKey:        "alb-prod",
+			CloudID:           "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/prod-alb/1",
+			Name:              "prod-alb",
+			Type:              "application",
+			Scheme:            "internet-facing",
+			VPCKey:            "vpc-1",
+			SubnetKeys:        []string{"sub-pub"},
+			SecurityGroupKeys: []string{"sg-alb"},
+			Listeners: []model.LBListener{{
+				LogicalKey:             "listener-443",
+				Port:                   443,
+				Protocol:               "HTTPS",
+				DefaultTargetGroupKeys: []string{"tg-es"},
+			}},
+			OriginLayer: model.LayerLive,
+		}
+		live.Workloads["ecs-search"] = &model.Workload{
+			LogicalKey:       "ecs-search",
+			CloudID:          "arn:aws:ecs:us-east-1:123456789012:service/prod/search",
+			TerraformAddress: "aws_ecs_service.search",
+			Kind:             "ecs",
+			VPCKey:           "vpc-1",
+			SubnetKeys:       []string{"sub-priv"},
+			AttachedSGKeys:   []string{"sg-ecs"},
+			TargetGroupKeys:  []string{"tg-es"},
+			ContainerPorts:   []int{9200},
+			OriginLayer:      model.LayerLive,
+		}
+
+		res, findings := NewTTNET001().Evaluate(&EvalContext{Live: live})
+		if res.Status != model.CheckCompleted || len(findings) != 1 {
+			t.Fatalf("expected 1 LB TT-NET-001 finding, got res=%+v findings=%+v", res, findings)
+		}
+		f := findings[0]
+		if f.Severity != model.SeverityCritical || f.Resource.Type != "aws_ecs_service" {
+			t.Fatalf("expected CRITICAL aws_ecs_service finding, got %+v", f)
+		}
+		if f.MatchProtocol != "tcp" || f.MatchPort != 9200 || f.MatchSGKey != "" || f.MatchRuleKey != "" {
+			t.Fatalf("unexpected LB finding correlation fields: %+v", f)
+		}
+		if !strings.Contains(f.Evidence.Live, "ALB prod-alb") || !strings.Contains(f.Evidence.Live, "listener tcp/443 -> target group tg-es:9200") {
+			t.Fatalf("expected full LB hop in live evidence, got %q", f.Evidence.Live)
+		}
+		if !strings.Contains(f.Remediation, "prod-alb") {
+			t.Fatalf("expected tailored LB remediation, got %q", f.Remediation)
+		}
+	})
+
+	t.Run("internet-facing NLB exposing private EC2 on tcp/5432 triggers TT-NET-001 and TT-NET-003 handles nil SG cleanly", func(t *testing.T) {
+		now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+		oldCreated := now.Add(-30 * 24 * time.Hour)
+		window := model.TimeWindow{Start: now.Add(-7 * 24 * time.Hour), End: now}
+
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.SecurityGroups["sg-priv-db"] = &model.SecurityGroup{
+			LogicalKey:  "sg-priv-db",
+			CloudID:     "sg-priv-db",
+			VPCKey:      "vpc-1",
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.IngressRule{{
+				SGKey:           "sg-priv-db",
+				Protocol:        "tcp",
+				FromPort:        5432,
+				ToPort:          5432,
+				TargetType:      "cidr_v4",
+				CanonicalTarget: "10.0.1.0/24",
+				OriginLayer:     model.LayerLive,
+			}},
+		}
+		live.TargetGroups["tg-pg"] = &model.TargetGroup{
+			LogicalKey:  "tg-pg",
+			CloudID:     "tg-pg",
+			Name:        "pg-tg",
+			VPCKey:      "vpc-1",
+			Port:        5432,
+			Protocol:    "TCP",
+			TargetType:  "instance",
+			Targets:     []model.LBTarget{{ID: "i-db-priv", Port: 5432}},
+			OriginLayer: model.LayerLive,
+		}
+		live.LoadBalancers["nlb-db"] = &model.LoadBalancer{
+			LogicalKey: "nlb-db",
+			CloudID:    "nlb-db",
+			Name:       "db-nlb",
+			Type:       "network",
+			Scheme:     "internet-facing",
+			VPCKey:     "vpc-1",
+			SubnetKeys: []string{"sub-pub"},
+			Listeners: []model.LBListener{{
+				LogicalKey:             "nlb-l-5432",
+				Port:                   5432,
+				Protocol:               "TCP",
+				DefaultTargetGroupKeys: []string{"tg-pg"},
+			}},
+			OriginLayer: model.LayerLive,
+		}
+		live.Workloads["i-db-priv"] = &model.Workload{
+			LogicalKey:         "i-db-priv",
+			CloudID:            "i-db-priv",
+			TerraformAddress:   "aws_instance.db",
+			Kind:               "ec2",
+			VPCKey:             "vpc-1",
+			SubnetKeys:         []string{"sub-priv"},
+			AttachedSGKeys:     []string{"sg-priv-db"},
+			ENIMatchConfidence: "exact",
+			ResolvedENIs:       []model.ENI{{ID: "eni-db-priv", SubnetID: "sub-priv", PrivateIP: "10.0.2.20"}},
+			OriginLayer:        model.LayerLive,
+		}
+		live.FlowLogCoverages = []model.FlowLogCoverage{{
+			ResourceID:   "vpc-1",
+			ResourceType: "vpc",
+			Active:       true,
+			TrafficType:  "ALL",
+			CreatedAt:    &oldCreated,
+		}}
+
+		rt := &model.RuntimeEvidence{
+			SchemaVersion:   "v1",
+			Window:          window,
+			FlowLogCoverage: live.FlowLogCoverages,
+			Observations: []model.FlowObservation{{
+				InterfaceID:      "eni-db-priv",
+				DstPort:          5432,
+				Protocol:         "tcp",
+				Direction:        "ingress",
+				SrcIsPublic:      true,
+				ObservedSrcCIDRs: []string{"198.51.100.8/32"},
+				Action:           "ACCEPT",
+				PacketCount:      44,
+				ByteCount:        8800,
+			}},
+		}
+
+		ctx := &EvalContext{Live: live, Runtime: rt}
+		res1, f1 := NewTTNET001().Evaluate(ctx)
+		if res1.Status != model.CheckCompleted || len(f1) != 1 {
+			t.Fatalf("expected 1 NLB TT-NET-001 finding, got res=%+v findings=%+v", res1, f1)
+		}
+		if !strings.Contains(f1[0].Evidence.Live, "NLB db-nlb") {
+			t.Fatalf("expected NLB hop in evidence, got %q", f1[0].Evidence.Live)
+		}
+
+		res3, f3 := NewTTNET003().Evaluate(ctx)
+		if res3.Status != model.CheckCompleted || len(f3) != 1 {
+			t.Fatalf("expected 1 TT-NET-003 finding for NLB target, got res=%+v findings=%+v", res3, f3)
+		}
+		if f3[0].VerificationStatus != model.VerificationConfirmed || f3[0].MatchSGKey != "" || f3[0].MatchRuleKey != "" {
+			t.Fatalf("unexpected TT-NET-003 finding for LB target: %+v", f3[0])
+		}
+	})
+
+	t.Run("EKS public endpoint 0.0.0.0/0 triggers TT-NET-001 on tcp/6443 and private EKS does not", func(t *testing.T) {
+		live := makeBaseVPCSnapshot(model.LayerLive)
+		live.Workloads["eks:prod"] = &model.Workload{
+			LogicalKey:           "eks:prod",
+			CloudID:              "prod",
+			TerraformAddress:     "aws_eks_cluster.prod",
+			Kind:                 "eks",
+			VPCKey:               "vpc-1",
+			SubnetKeys:           []string{"sub-priv"},
+			Port:                 6443,
+			ClusterName:          "prod",
+			EndpointPublicAccess: true,
+			PublicAccessCIDRs:    []string{"0.0.0.0/0"},
+			OriginLayer:          model.LayerLive,
+		}
+		live.Workloads["eks:private"] = &model.Workload{
+			LogicalKey:           "eks:private",
+			CloudID:              "private",
+			TerraformAddress:     "aws_eks_cluster.private",
+			Kind:                 "eks",
+			VPCKey:               "vpc-1",
+			SubnetKeys:           []string{"sub-priv"},
+			Port:                 6443,
+			ClusterName:          "private",
+			EndpointPublicAccess: false,
+			OriginLayer:          model.LayerLive,
+		}
+
+		res, findings := NewTTNET001().Evaluate(&EvalContext{Live: live})
+		if res.Status != model.CheckCompleted || len(findings) != 1 {
+			t.Fatalf("expected 1 EKS TT-NET-001 finding, got res=%+v findings=%+v", res, findings)
+		}
+		f := findings[0]
+		if f.Severity != model.SeverityHigh || f.Resource.Type != "aws_eks_cluster" || f.Resource.TerraformAddress != "aws_eks_cluster.prod" {
+			t.Fatalf("unexpected EKS finding: %+v", f)
+		}
+		if f.MatchProtocol != "tcp" || f.MatchPort != 6443 || f.MatchSGKey != "" || f.MatchRuleKey != "" {
+			t.Fatalf("unexpected EKS match fields: %+v", f)
+		}
+		if !strings.Contains(f.Evidence.Live, "endpoint_public_access=true") || !strings.Contains(f.Evidence.Live, "0.0.0.0/0") {
+			t.Fatalf("expected EKS endpoint evidence, got %q", f.Evidence.Live)
+		}
+		wantRem := "Set endpoint_public_access = false or restrict public_access_cidrs to trusted corporate CIDRs."
+		if f.Remediation != wantRem {
+			t.Fatalf("unexpected EKS remediation:\n got: %q\nwant: %q", f.Remediation, wantRem)
+		}
+	})
+}
+
+func TestV020_CustomPortPolicy(t *testing.T) {
+	policy, err := model.NewPortPolicy("merge", []int{9092}, nil, []int{22})
+	if err != nil {
+		t.Fatalf("NewPortPolicy error: %v", err)
+	}
+
+	live := makeBaseVPCSnapshot(model.LayerLive)
+	live.SecurityGroups["sg-custom"] = &model.SecurityGroup{
+		LogicalKey:  "sg-custom",
+		CloudID:     "sg-custom",
+		VPCKey:      "vpc-1",
+		OriginLayer: model.LayerLive,
+		IngressRules: []model.IngressRule{
+			{SGKey: "sg-custom", Protocol: "tcp", FromPort: 9092, ToPort: 9092, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+			{SGKey: "sg-custom", Protocol: "tcp", FromPort: 22, ToPort: 22, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+		},
+	}
+	live.Workloads["i-kafka"] = &model.Workload{
+		LogicalKey:     "i-kafka",
+		CloudID:        "i-kafka",
+		Kind:           "ec2",
+		VPCKey:         "vpc-1",
+		SubnetKeys:     []string{"sub-pub"},
+		AttachedSGKeys: []string{"sg-custom"},
+		PublicIP:       "198.51.100.90",
+		OriginLayer:    model.LayerLive,
+	}
+
+	res, findings := NewTTNET001().Evaluate(&EvalContext{Live: live, PortPolicy: &policy})
+	if res.Status != model.CheckCompleted || len(findings) != 1 {
+		t.Fatalf("expected 1 finding for custom Tier1 port 9092 with port 22 excluded, got res=%+v findings=%+v", res, findings)
+	}
+	if findings[0].MatchPort != 9092 || findings[0].Severity != model.SeverityCritical {
+		t.Fatalf("expected CRITICAL finding on port 9092, got %+v", findings[0])
+	}
+
+	// Verify TT-NET-002 also respects custom PortPolicy on private workloads.
+	live.Workloads["i-kafka"].SubnetKeys = []string{"sub-priv"}
+	live.Workloads["i-kafka"].PublicIP = ""
+	res2, f2 := NewTTNET002().Evaluate(&EvalContext{Live: live, PortPolicy: &policy})
+	if res2.Status != model.CheckCompleted || len(f2) != 1 {
+		t.Fatalf("expected 1 TT-NET-002 finding for custom port 9092 only, got res=%+v findings=%+v", res2, f2)
+	}
+	if f2[0].MatchRuleKey != "tcp:9092-9092:cidr_v4:0.0.0.0/0" || f2[0].Severity != model.SeverityLow {
+		t.Fatalf("unexpected TT-NET-002 finding: %+v", f2[0])
+	}
+}

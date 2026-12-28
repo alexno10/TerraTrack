@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/alexno10/TerraTrack/internal/graph"
 	"github.com/alexno10/TerraTrack/internal/model"
 )
 
@@ -136,15 +137,15 @@ func obsIsFromPublic(obs model.FlowObservation) bool {
 	return false
 }
 
-func (t exposedTarget) matchObservation(obs model.FlowObservation) (ruleSource, bool) {
+func (t exposedTarget) matchObservation(ctx *EvalContext, obs model.FlowObservation) (ruleSource, bool) {
 	proto := model.NormalizeProtocol(obs.Protocol)
 	if !t.wildcard {
-		if proto == t.protocol && obs.DstPort == t.port {
+		if (t.protocol == "all" || proto == t.protocol) && obs.DstPort == t.port {
 			return ruleSource{sg: t.sg, rule: t.rule}, true
 		}
 		return ruleSource{}, false
 	}
-	if obs.DstPort >= 32768 || !isSensitivePort(proto, obs.DstPort) {
+	if obs.DstPort >= 32768 || !isSensitivePort(ctx, proto, obs.DstPort) {
 		return ruleSource{}, false
 	}
 	for _, src := range t.wildcardSources {
@@ -262,7 +263,7 @@ func (ttNet003) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding) 
 				if !obsIsFromPublic(obs) {
 					continue
 				}
-				matchedSrc, ok := t.matchObservation(obs)
+				matchedSrc, ok := t.matchObservation(ctx, obs)
 				if !ok {
 					continue
 				}
@@ -330,10 +331,10 @@ func net003Finding(ctx *EvalContext, w *model.Workload, ref model.ResourceRef, w
 		RelatedFindings:    []string{},
 		Resource:           ref,
 		Evidence:           buildWorkloadEvidenceBundle(ctx, w, t.protocol, t.port, t.wildcard, runtimeText),
-		Remediation:        net001Remediation(w.Kind, portLabel),
+		Remediation:        net001Remediation(w, t, portLabel),
 		MatchWorkloadKey:   wKey,
 		MatchSGKey:         canonicalSGKey(ctx, t.sg),
-		MatchRuleKey:       t.rule.CanonicalKey(),
+		MatchRuleKey:       targetMatchRuleKey(t),
 		MatchResourceKey:   wKey,
 		MatchProtocol:      t.protocol,
 		MatchPort:          t.port,
@@ -345,10 +346,10 @@ type cidrRuleEntry struct {
 	prefix netip.Prefix
 }
 
-func workloadCIDRRules(ctx *EvalContext, snap *model.LayerSnapshot, sgIndex map[string]string, w *model.Workload) []cidrRuleEntry {
+func workloadCIDRRules(ctx *EvalContext, snap *model.LayerSnapshot, topo *graph.Topology, sgIndex map[string]string, w *model.Workload) []cidrRuleEntry {
 	var out []cidrRuleEntry
 	for _, sg := range attachedSGsForWorkload(ctx, snap, sgIndex, w) {
-		for _, r := range sg.IngressRules {
+		for _, r := range expandedSGRules(topo, sg) {
 			if r.TargetType != "cidr_v4" && r.TargetType != "cidr_v6" {
 				continue
 			}
@@ -466,7 +467,7 @@ func (ttNet004) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding) 
 		if w == nil {
 			continue
 		}
-		cidrRulesByWorkload[canonicalWorkloadKey(ctx, w)] = workloadCIDRRules(ctx, snap, sgIndex, w)
+		cidrRulesByWorkload[canonicalWorkloadKey(ctx, w)] = workloadCIDRRules(ctx, snap, topo, sgIndex, w)
 	}
 
 	var findings []model.Finding
@@ -478,7 +479,7 @@ func (ttNet004) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding) 
 		}
 
 		seenRules := make(map[string]struct{})
-		for _, rule := range sortedIngressRules(sg.IngressRules) {
+		for _, rule := range expandedSGRules(topo, sg) {
 			if !isBroadCIDRRule(rule) {
 				continue
 			}

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/alexno10/TerraTrack/internal/config"
 	"github.com/alexno10/TerraTrack/internal/engine"
 	"github.com/alexno10/TerraTrack/internal/ingest/aws"
 	"github.com/alexno10/TerraTrack/internal/ingest/runtime"
@@ -1216,4 +1217,375 @@ func TestCollectorFailureDowngradesDependentFindings(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConfigSuppressionsOverridesAndPortPolicy(t *testing.T) {
+	t.Run("active suppression moves finding to SuppressedFindings and exits 0", func(t *testing.T) {
+		planSnap := newPublicEC2Snapshot(model.LayerDeclared, "i-web", "aws_instance.web", "sg-web", "aws_security_group.web")
+		cfg, err := config.Parse(strings.NewReader(`
+version: 1
+suppressions:
+  - rule_id: TT-NET-001
+    resource: "aws_instance.*"
+    reason: "temporary bastion maintenance"
+    expires: "2027-01-15"
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode:       engine.ModeScan,
+			PlanPath:   "plan.json",
+			ConfigPath: ".terratrack.yaml",
+			Config:     cfg,
+			Plan:       &tfplan.PlanBundle{Declared: planSnap},
+			FailOn:     model.SeverityMedium,
+			Now:        fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode != model.ExitClean {
+			t.Fatalf("expected exit 0 when all findings suppressed, got %d (findings=%+v)", exitCode, rep.Findings)
+		}
+		if len(rep.Findings) != 0 || rep.Summary.FindingsTotal != 0 {
+			t.Fatalf("expected 0 active findings, got %+v (summary=%+v)", rep.Findings, rep.Summary)
+		}
+		if len(rep.SuppressedFindings) != 1 || rep.Summary.SuppressedTotal != 1 {
+			t.Fatalf("expected 1 suppressed finding, got %+v (summary=%+v)", rep.SuppressedFindings, rep.Summary)
+		}
+		sf := rep.SuppressedFindings[0]
+		if sf.RuleID != "TT-NET-001" || sf.Pattern != "aws_instance.*" || sf.Reason != "temporary bastion maintenance" || sf.Expires != "2027-01-15" {
+			t.Fatalf("unexpected suppressed entry: %+v", sf)
+		}
+		if rep.Inputs.Config != ".terratrack.yaml" {
+			t.Fatalf("expected inputs.config '.terratrack.yaml', got %q", rep.Inputs.Config)
+		}
+		if len(rep.Warnings) != 0 {
+			t.Fatalf("expected no warnings for active suppression, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("expired suppression does not suppress, emits warning, and exits 1", func(t *testing.T) {
+		planSnap := newPublicEC2Snapshot(model.LayerDeclared, "i-web", "aws_instance.web", "sg-web", "aws_security_group.web")
+		cfg, err := config.Parse(strings.NewReader(`
+version: 1
+suppressions:
+  - rule_id: TT-NET-001
+    resource: "aws_instance.web"
+    reason: "old exception"
+    expires: "2026-12-01"
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode:   engine.ModeScan,
+			Config: cfg,
+			Plan:   &tfplan.PlanBundle{Declared: planSnap},
+			FailOn: model.SeverityMedium,
+			Now:    fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1 on expired suppression, got %d", exitCode)
+		}
+		if len(rep.Findings) != 1 || len(rep.SuppressedFindings) != 0 || rep.Summary.SuppressedTotal != 0 {
+			t.Fatalf("expected 1 active and 0 suppressed findings, got active=%+v suppressed=%+v", rep.Findings, rep.SuppressedFindings)
+		}
+		if len(rep.Warnings) != 1 || !strings.Contains(rep.Warnings[0], "expired suppression") {
+			t.Fatalf("expected expired suppression warning, got %v", rep.Warnings)
+		}
+	})
+
+	t.Run("severity overrides downgrade TT-NET-001 and upgrade TT-NET-002", func(t *testing.T) {
+		planSnap := newPublicEC2Snapshot(model.LayerDeclared, "i-web", "aws_instance.web", "sg-web", "aws_security_group.web")
+		cfgDown, err := config.Parse(strings.NewReader(`
+version: 1
+severity:
+  overrides:
+    TT-NET-001: low
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode:   engine.ModeScan,
+			Config: cfgDown,
+			Plan:   &tfplan.PlanBundle{Declared: planSnap},
+			FailOn: model.SeverityMedium,
+			Now:    fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode != model.ExitClean {
+			t.Fatalf("expected exit 0 after downgrading TT-NET-001 to low, got %d", exitCode)
+		}
+		if len(rep.Findings) != 1 || rep.Findings[0].Severity != model.SeverityLow || rep.Summary.BySeverity.Low != 1 {
+			t.Fatalf("expected 1 low finding, got findings=%+v summary=%+v", rep.Findings, rep.Summary)
+		}
+
+		// Upgrade TT-NET-002 on a private workload to high -> fails --fail-on high.
+		privSnap := newPublicEC2Snapshot(model.LayerDeclared, "i-priv", "aws_instance.priv", "sg-priv", "aws_security_group.priv")
+		privSnap.Workloads["i-priv"].PublicIP = ""
+		privSnap.Workloads["i-priv"].AssociatePublicIP = boolPtr(false)
+		privSnap.Workloads["i-priv"].ResolvedENIs = nil
+		cfgUp, err := config.Parse(strings.NewReader(`
+version: 1
+severity:
+  overrides:
+    TT-NET-002: high
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+		rep2, exitCode2, err := engine.Run(engine.RunOptions{
+			Mode:   engine.ModeScan,
+			Config: cfgUp,
+			Plan:   &tfplan.PlanBundle{Declared: privSnap},
+			FailOn: model.SeverityHigh,
+			Now:    fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode2 != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1 after upgrading TT-NET-002 to high, got %d", exitCode2)
+		}
+		if len(rep2.Findings) != 1 || rep2.Findings[0].ID != "TT-NET-002" || rep2.Findings[0].Severity != model.SeverityHigh {
+			t.Fatalf("expected 1 high TT-NET-002 finding, got %+v", rep2.Findings)
+		}
+	})
+
+	t.Run("custom sensitive_ports via config triggers on custom port and excludes removed port", func(t *testing.T) {
+		planSnap := newPublicEC2Snapshot(model.LayerDeclared, "i-kafka", "aws_instance.kafka", "sg-kafka", "aws_security_group.kafka")
+		planSnap.SecurityGroups["sg-kafka"].IngressRules = []model.IngressRule{
+			{SGKey: "sg-kafka", Protocol: "tcp", FromPort: 9092, ToPort: 9092, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerDeclared},
+			{SGKey: "sg-kafka", Protocol: "tcp", FromPort: 22, ToPort: 22, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerDeclared},
+		}
+		cfg, err := config.Parse(strings.NewReader(`
+version: 1
+sensitive_ports:
+  mode: merge
+  tier1: [9092]
+  exclude: [22]
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode:   engine.ModeScan,
+			Config: cfg,
+			Plan:   &tfplan.PlanBundle{Declared: planSnap},
+			FailOn: model.SeverityCritical,
+			Now:    fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode != model.ExitPolicyFailed || len(rep.Findings) != 1 || rep.Findings[0].MatchPort != 9092 || rep.Findings[0].Severity != model.SeverityCritical {
+			t.Fatalf("expected single CRITICAL finding on 9092 with exit 1, got exit=%d findings=%+v", exitCode, rep.Findings)
+		}
+	})
+
+	t.Run("invalid port policy in Config returns ExitInvalidInput", func(t *testing.T) {
+		badCfg := &config.Config{
+			Version:        1,
+			SensitivePorts: config.SensitivePortsConfig{Mode: "invalid-mode"},
+		}
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode:   engine.ModeScan,
+			Config: badCfg,
+			Plan:   &tfplan.PlanBundle{Declared: model.NewLayerSnapshot(model.LayerDeclared)},
+			Now:    fixedNow,
+		})
+		if err == nil || exitCode != model.ExitInvalidInput || rep != nil {
+			t.Fatalf("expected ExitInvalidInput error for invalid port policy, got rep=%+v exit=%d err=%v", rep, exitCode, err)
+		}
+	})
+}
+
+func TestV020CollectorFailureDowngradesAndFailClosed(t *testing.T) {
+	t.Run("ec2:DescribeNetworkAcls failure downgrades EC2 TT-NET-001 and exits 4 even when finding is suppressed", func(t *testing.T) {
+		liveSnap := newPublicEC2Snapshot(model.LayerLive, "i-web", "aws_instance.web", "sg-web", "aws_security_group.web")
+		cfg, err := config.Parse(strings.NewReader(`
+version: 1
+suppressions:
+  - rule_id: TT-NET-001
+    resource: "aws_instance.web"
+    reason: "accepted"
+    expires: "2027-01-15"
+`))
+		if err != nil {
+			t.Fatalf("config.Parse: %v", err)
+		}
+
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode:   engine.ModeAnalyze,
+			Config: cfg,
+			Live: &aws.CollectResult{
+				Snapshot:  liveSnap,
+				AccountID: "123456789012",
+				Region:    "us-east-1",
+				Errors: []aws.CollectorError{{
+					Service:      "ec2",
+					Action:       "ec2:DescribeNetworkAcls",
+					AccessDenied: true,
+					Err:          errors.New("AccessDenied"),
+				}},
+			},
+			FailOn: model.SeverityNone,
+			Now:    fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode != model.ExitAssuranceIncomplete {
+			t.Fatalf("expected fail-closed exit 4 even when suppressed, got %d", exitCode)
+		}
+		if len(rep.SuppressedFindings) != 1 || rep.SuppressedFindings[0].Finding.VerificationStatus != model.VerificationNotVerified {
+			t.Fatalf("expected suppressed TT-NET-001 downgraded to not_verified, got %+v", rep.SuppressedFindings)
+		}
+		for _, id := range []string{"TT-NET-001", "TT-NET-002"} {
+			c, ok := checkByID(rep, id)
+			if !ok || c.Status != model.CheckFailed || !strings.Contains(c.Message, "ec2:DescribeNetworkAcls") {
+				t.Fatalf("expected %s failed for ec2:DescribeNetworkAcls, got %+v", id, c)
+			}
+		}
+	})
+
+	t.Run("eks:DescribeCluster failure downgrades EKS TT-NET-001 while keeping EC2 TT-NET-001 confirmed", func(t *testing.T) {
+		liveSnap := newPublicEC2Snapshot(model.LayerLive, "i-web", "aws_instance.web", "sg-web", "aws_security_group.web")
+		liveSnap.Workloads["eks:prod"] = &model.Workload{
+			LogicalKey:           "eks:prod",
+			CloudID:              "prod",
+			TerraformAddress:     "aws_eks_cluster.prod",
+			Kind:                 "eks",
+			VPCKey:               "vpc-1",
+			SubnetKeys:           []string{"subnet-pub"},
+			Port:                 6443,
+			ClusterName:          "prod",
+			EndpointPublicAccess: true,
+			PublicAccessCIDRs:    []string{"0.0.0.0/0"},
+			OriginLayer:          model.LayerLive,
+		}
+
+		rep, exitCode, err := engine.Run(engine.RunOptions{
+			Mode: engine.ModeAnalyze,
+			Live: &aws.CollectResult{
+				Snapshot:  liveSnap,
+				AccountID: "123456789012",
+				Region:    "us-east-1",
+				Errors: []aws.CollectorError{{
+					Service:      "eks",
+					Action:       "eks:DescribeCluster",
+					AccessDenied: true,
+					Err:          errors.New("AccessDenied"),
+				}},
+			},
+			FailOn: model.SeverityNone,
+			Now:    fixedNow,
+		})
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if exitCode != model.ExitAssuranceIncomplete {
+			t.Fatalf("expected exit 4, got %d", exitCode)
+		}
+
+		var ec2F, eksF *model.Finding
+		for i := range rep.Findings {
+			if rep.Findings[i].ID != "TT-NET-001" {
+				continue
+			}
+			switch rep.Findings[i].Resource.Type {
+			case "aws_instance":
+				ec2F = &rep.Findings[i]
+			case "aws_eks_cluster":
+				eksF = &rep.Findings[i]
+			}
+		}
+		if ec2F == nil || ec2F.VerificationStatus != model.VerificationConfirmed {
+			t.Fatalf("expected EC2 TT-NET-001 to stay confirmed, got %+v", ec2F)
+		}
+		if eksF == nil || eksF.VerificationStatus != model.VerificationNotVerified || !strings.Contains(eksF.Evidence.Live, "eks:DescribeCluster") {
+			t.Fatalf("expected EKS TT-NET-001 downgraded to not_verified, got %+v", eksF)
+		}
+		c2, _ := checkByID(rep, "TT-NET-002")
+		if c2.Status == model.CheckFailed {
+			t.Fatalf("eks:DescribeCluster must not mark TT-NET-002 failed, got %+v", c2)
+		}
+	})
+
+	t.Run("elasticloadbalancing and ecs collector failures mark exact affected checks failed", func(t *testing.T) {
+		for _, tc := range []struct {
+			service       string
+			action        string
+			wantFailed    []string
+			wantNotFailed []string
+		}{
+			{
+				service:       "elasticloadbalancing",
+				action:        "elasticloadbalancing:DescribeLoadBalancers",
+				wantFailed:    []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-DRIFT-003"},
+				wantNotFailed: []string{"TT-NET-004", "TT-DRIFT-001", "TT-DRIFT-002", "TT-OBS-001"},
+			},
+			{
+				service:       "ecs",
+				action:        "ecs:DescribeServices",
+				wantFailed:    []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-NET-004", "TT-DRIFT-003", "TT-OBS-001"},
+				wantNotFailed: []string{"TT-DRIFT-001", "TT-DRIFT-002"},
+			},
+			{
+				service:       "ec2",
+				action:        "ec2:GetManagedPrefixListEntries",
+				wantFailed:    []string{"TT-NET-001", "TT-NET-002", "TT-NET-003", "TT-NET-004", "TT-DRIFT-002"},
+				wantNotFailed: []string{"TT-DRIFT-001", "TT-DRIFT-003", "TT-OBS-001"},
+			},
+		} {
+			t.Run(tc.action, func(t *testing.T) {
+				plan, state, live, rt := newExposedRDSScenario()
+				live.Errors = []aws.CollectorError{{
+					Service:      tc.service,
+					Action:       tc.action,
+					AccessDenied: true,
+					Err:          errors.New("AccessDenied"),
+				}}
+				rep, exitCode, err := engine.Run(engine.RunOptions{
+					Mode:          engine.ModeCompare,
+					Plan:          plan,
+					State:         state,
+					Live:          live,
+					Runtime:       rt,
+					RuntimeSource: "file",
+					FailOn:        model.SeverityNone,
+					Now:           fixedNow,
+				})
+				if err != nil {
+					t.Fatalf("Run error: %v", err)
+				}
+				if exitCode != model.ExitAssuranceIncomplete {
+					t.Fatalf("expected exit 4, got %d", exitCode)
+				}
+				for _, id := range tc.wantFailed {
+					c, ok := checkByID(rep, id)
+					if !ok || c.Status != model.CheckFailed || !strings.Contains(c.Message, tc.action) {
+						t.Fatalf("expected %s failed for %s, got %+v", id, tc.action, c)
+					}
+				}
+				for _, id := range tc.wantNotFailed {
+					c, ok := checkByID(rep, id)
+					if !ok || c.Status == model.CheckFailed {
+						t.Fatalf("expected %s NOT failed for %s, got %+v", id, tc.action, c)
+					}
+				}
+			})
+		}
+	})
 }

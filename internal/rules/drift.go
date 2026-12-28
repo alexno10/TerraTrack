@@ -29,12 +29,27 @@ func sgRuleKeySet(sg *model.SecurityGroup) map[string]struct{} {
 	return set
 }
 
-func classifyRuleRisk(rule model.IngressRule) (broad bool, sensitive bool, wildcard bool, tier model.PortTier) {
+func classifyRuleRisk(policy model.PortPolicy, rule model.IngressRule) (broad bool, sensitive bool, wildcard bool, tier model.PortTier) {
 	broad = isBroadCIDRRule(rule)
 	wildcard = isWildcardPortRule(rule)
-	tier, _ = model.ClassifySensitivePort(rule.Protocol, rule.FromPort, rule.ToPort)
+	tier, _ = policy.Classify(rule.Protocol, rule.FromPort, rule.ToPort)
 	sensitive = wildcard || tier != model.TierNone
 	return broad, sensitive, wildcard, tier
+}
+
+func classifyRuleRiskExpanded(topo *graph.Topology, policy model.PortPolicy, rule model.IngressRule) (broad bool, sensitive bool, wildcard bool, tier model.PortTier, expanded []model.IngressRule) {
+	broad, sensitive, wildcard, tier = classifyRuleRisk(policy, rule)
+	if topo != nil && rule.TargetType == "prefix_list" {
+		expRules, _ := topo.ExpandIngressRules([]model.IngressRule{rule})
+		expanded = expRules
+		for _, er := range expRules {
+			if isBroadCIDRRule(er) || isPublicExposureCIDRRule(er) {
+				broad = true
+			}
+		}
+		return broad, sensitive, wildcard, tier, expanded
+	}
+	return broad, sensitive, wildcard, tier, []model.IngressRule{rule}
 }
 
 func ruleMatchPort(rule model.IngressRule, wildcard bool) int {
@@ -153,13 +168,72 @@ func stringSliceAttr(m map[string]any, key string) []string {
 	}
 }
 
+func mapSliceAttr(m map[string]any, key string) []map[string]any {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case map[string]any:
+		return []map[string]any{v}
+	case []map[string]any:
+		return v
+	case []any:
+		out := make([]map[string]any, 0, len(v))
+		for _, item := range v {
+			if sub, ok := item.(map[string]any); ok {
+				out = append(out, sub)
+			}
+		}
+		return out
+	default:
+		return nil
+	}
+}
+
+func eksCIDRsHavePublic(cidrs []string) bool {
+	hasNonEmpty := false
+	for _, raw := range cidrs {
+		c := strings.TrimSpace(raw)
+		if c == "" {
+			continue
+		}
+		hasNonEmpty = true
+		if model.IsAnyCIDR(c) || prefixHasPublicIP(c) {
+			return true
+		}
+	}
+	return !hasNonEmpty
+}
+
 func attrsShowPublicWorkload(resType string, attrs map[string]any) (bool, string) {
 	if attrs == nil {
 		return false, ""
 	}
-	if resType == "aws_db_instance" {
+	switch resType {
+	case "aws_db_instance":
 		if boolAttr(attrs, "publicly_accessible") {
 			return true, "publicly_accessible=true"
+		}
+		return false, ""
+	case "aws_eks_cluster":
+		for _, vc := range mapSliceAttr(attrs, "vpc_config") {
+			if !boolAttr(vc, "endpoint_public_access") {
+				continue
+			}
+			cidrs := stringSliceAttr(vc, "public_access_cidrs")
+			if eksCIDRsHavePublic(cidrs) {
+				if len(cidrs) > 0 {
+					return true, fmt.Sprintf("endpoint_public_access=true, public_access_cidrs=[%s]", strings.Join(cidrs, ", "))
+				}
+				return true, "endpoint_public_access=true"
+			}
+		}
+		return false, ""
+	case "aws_ecs_service":
+		for _, nc := range mapSliceAttr(attrs, "network_configuration") {
+			if boolAttr(nc, "assign_public_ip") {
+				return true, "assign_public_ip=true"
+			}
 		}
 		return false, ""
 	}
@@ -182,17 +256,43 @@ func attrsShowPublicWorkload(resType string, attrs map[string]any) (bool, string
 	return false, ""
 }
 
+func isWorkloadResourceType(resType string) bool {
+	switch resType {
+	case "aws_db_instance", "aws_instance", "aws_ecs_service", "aws_eks_cluster":
+		return true
+	default:
+		return false
+	}
+}
+
+func changeWorkloadCloudID(ch tfplan.ResourceChange) string {
+	if ch.Type == "aws_db_instance" {
+		if ident := stringAttr(ch.Before, "identifier"); ident != "" {
+			return ident
+		}
+	}
+	if ch.Type == "aws_eks_cluster" {
+		if name := stringAttr(ch.Before, "name"); name != "" {
+			return name
+		}
+	}
+	if id := stringAttr(ch.Before, "id"); id != "" {
+		return id
+	}
+	return stringAttr(ch.Before, "name")
+}
+
 func workloadChangeRemovedPublic(ctx *EvalContext, refs ...*model.Workload) bool {
 	if ctx == nil || len(ctx.Changes) == 0 {
 		return false
 	}
 	ref, wKey := resolvedWorkloadResourceRef(ctx, refs...)
 	for _, ch := range ctx.Changes {
-		if ch.Type != "aws_db_instance" && ch.Type != "aws_instance" {
+		if !isWorkloadResourceType(ch.Type) {
 			continue
 		}
 		chAddr := strings.TrimSpace(ch.Address)
-		chID := stringAttr(ch.Before, "id")
+		chID := changeWorkloadCloudID(ch)
 		matches := (ref.TerraformAddress != "" && chAddr == ref.TerraformAddress) ||
 			(ref.CloudID != "" && chID == ref.CloudID) ||
 			(wKey != "" && chAddr == wKey)
@@ -214,7 +314,7 @@ func findActualWorkloadForChange(ctx *EvalContext, snap *model.LayerSnapshot, ch
 	}
 	return findMatchingWorkload(ctx, snap, &model.Workload{
 		TerraformAddress: ch.Address,
-		CloudID:          stringAttr(ch.Before, "id"),
+		CloudID:          changeWorkloadCloudID(ch),
 	})
 }
 
@@ -248,6 +348,9 @@ func workloadExposureLayerEvidence(ctx *EvalContext, snap *model.LayerSnapshot, 
 	if w == nil {
 		return fmt.Sprintf("not present in %s snapshot", snap.Layer)
 	}
+	if strings.EqualFold(w.Kind, "eks") {
+		return formatEKSAccessEvidence(w)
+	}
 	exp := topologyFor(ctx, snap).ResolveWorkloadExposure(*w)
 	var parts []string
 	if strings.EqualFold(w.Kind, "rds") {
@@ -267,6 +370,16 @@ func workloadExposureLayerEvidence(ctx *EvalContext, snap *model.LayerSnapshot, 
 		}
 	} else {
 		parts = append(parts, "private subnet(s) only")
+	}
+
+	if len(exp.LoadBalancerPaths) > 0 {
+		lbParts := make([]string, 0, len(exp.LoadBalancerPaths))
+		for _, p := range exp.LoadBalancerPaths {
+			lbParts = append(lbParts, formatLBPathEvidence(p))
+		}
+		slices.Sort(lbParts)
+		lbParts = slices.Compact(lbParts)
+		parts = append(parts, strings.Join(lbParts, "; "))
 	}
 	return strings.Join(parts, ", ")
 }
@@ -292,6 +405,9 @@ func isWorkloadPublicInSnapshot(w *model.Workload, exp graph.WorkloadExposure) b
 	}
 	if strings.EqualFold(w.Kind, "rds") {
 		return w.PubliclyAccessible
+	}
+	if strings.EqualFold(w.Kind, "eks") {
+		return exp.EffectivePublic
 	}
 	return exp.HasPublicAddressing || exp.EffectivePublic
 }
@@ -338,23 +454,34 @@ func obsMatchesRuleSource(obs model.FlowObservation, rulePrefix netip.Prefix, ha
 	return rulePrefix.Bits() == 0 && obs.SrcIsPublic
 }
 
-func shadowRuleRuntimeEvidence(ctx *EvalContext, attached []*model.Workload, rule model.IngressRule) (bool, string) {
-	if ctx == nil || ctx.Runtime == nil || len(attached) == 0 {
+func shadowRuleRuntimeEvidence(ctx *EvalContext, attached []*model.Workload, rules ...model.IngressRule) (bool, string) {
+	if ctx == nil || ctx.Runtime == nil || len(attached) == 0 || len(rules) == 0 {
 		return false, ""
 	}
-	hasPrefix := false
-	var rulePrefix netip.Prefix
-	if rule.TargetType == "cidr_v4" || rule.TargetType == "cidr_v6" {
-		if p, err := netip.ParsePrefix(strings.TrimSpace(rule.CanonicalTarget)); err == nil {
-			rulePrefix = p.Masked()
-			hasPrefix = true
-		}
+	type rulePrefixPair struct {
+		rule           model.IngressRule
+		prefix         netip.Prefix
+		spansEphemeral bool
 	}
-	if !hasPrefix {
+	var pairs []rulePrefixPair
+	for _, rule := range rules {
+		if rule.TargetType != "cidr_v4" && rule.TargetType != "cidr_v6" {
+			continue
+		}
+		p, err := netip.ParsePrefix(strings.TrimSpace(rule.CanonicalTarget))
+		if err != nil {
+			continue
+		}
+		pairs = append(pairs, rulePrefixPair{
+			rule:           rule,
+			prefix:         p.Masked(),
+			spansEphemeral: rule.ToPort >= 32768 || model.NormalizeProtocol(rule.Protocol) == "all",
+		})
+	}
+	if len(pairs) == 0 {
 		return false, ""
 	}
 
-	ruleSpansEphemeral := rule.ToPort >= 32768 || model.NormalizeProtocol(rule.Protocol) == "all"
 	var totalPackets, totalBytes int64
 	srcCIDRSet := make(map[string]struct{})
 	matchedPortSet := make(map[string]struct{})
@@ -373,15 +500,24 @@ func shadowRuleRuntimeEvidence(ctx *EvalContext, attached []*model.Workload, rul
 				continue
 			}
 			isUnknownDir := dir == "" || dir == "unknown"
-			if isUnknownDir && ruleSpansEphemeral && obs.DstPort >= 32768 {
-				if obs.TCPSynOnly == nil || !*obs.TCPSynOnly {
+
+			obsMatched := false
+			for _, rp := range pairs {
+				if isUnknownDir && rp.spansEphemeral && obs.DstPort >= 32768 {
+					if obs.TCPSynOnly == nil || !*obs.TCPSynOnly {
+						continue
+					}
+				}
+				if !rp.rule.Covers(obs.Protocol, obs.DstPort) {
 					continue
 				}
+				if !obsMatchesRuleSource(obs, rp.prefix, true) {
+					continue
+				}
+				obsMatched = true
+				break
 			}
-			if !rule.Covers(obs.Protocol, obs.DstPort) {
-				continue
-			}
-			if !obsMatchesRuleSource(obs, rulePrefix, hasPrefix) {
+			if !obsMatched {
 				continue
 			}
 			matched = true
@@ -449,6 +585,7 @@ func (ttDrift001) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 	actualTopo := topologyFor(ctx, actual)
 	stateTopo := topologyFor(ctx, ctx.State)
 	actualAttachments := buildSGAttachments(ctx, actual)
+	policy := effectivePortPolicy(ctx)
 
 	sgAttachedToLivePublicRDS := func(actualSG *model.SecurityGroup) bool {
 		if !actualIsLive || actualSG == nil {
@@ -498,7 +635,7 @@ func (ttDrift001) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 			if declSG != nil && actualIsLive && ctx.State != nil && stateSG != nil && !hasKey(stateRuleKeys, ruleKey) {
 				continue
 			}
-			broad, sensitive, wildcard, tier := classifyRuleRisk(rule)
+			broad, sensitive, wildcard, tier, _ := classifyRuleRiskExpanded(actualTopo, policy, rule)
 			if !broad || !sensitive {
 				continue
 			}
@@ -593,10 +730,14 @@ func (ttDrift001) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 		declExp := declTopo.ResolveWorkloadExposure(*declW)
 		actualExp := actualTopo.ResolveWorkloadExposure(*actualW)
 		isRDS := strings.EqualFold(declW.Kind, "rds") || strings.EqualFold(actualW.Kind, "rds")
+		isEKS := strings.EqualFold(declW.Kind, "eks") || strings.EqualFold(actualW.Kind, "eks")
 
 		var publicAttrFix, effectiveFix bool
 		if isRDS {
 			publicAttrFix = !declW.PubliclyAccessible && actualW.PubliclyAccessible
+			effectiveFix = !declExp.EffectivePublic && actualExp.EffectivePublic
+		} else if isEKS {
+			publicAttrFix = !declW.EndpointPublicAccess && actualW.EndpointPublicAccess
 			effectiveFix = !declExp.EffectivePublic && actualExp.EffectivePublic
 		} else {
 			publicAttrFix = !declExp.HasPublicAddressing && actualExp.HasPublicAddressing
@@ -610,7 +751,9 @@ func (ttDrift001) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 		if actualIsLive && ctx.State != nil {
 			if stateW := findMatchingWorkload(ctx, ctx.State, declW); stateW != nil {
 				stateExp := stateTopo.ResolveWorkloadExposure(*stateW)
-				stateHadAttr := (isRDS && stateW.PubliclyAccessible) || (!isRDS && stateExp.HasPublicAddressing)
+				stateHadAttr := (isRDS && stateW.PubliclyAccessible) ||
+					(isEKS && stateW.EndpointPublicAccess) ||
+					(!isRDS && !isEKS && stateExp.HasPublicAddressing)
 				stateHadEff := stateExp.EffectivePublic
 				changeWasFix := workloadChangeRemovedPublic(ctx, declW, actualW)
 				if !changeWasFix && !(publicAttrFix && stateHadAttr) && !(effectiveFix && stateHadEff) {
@@ -648,7 +791,7 @@ func (ttDrift001) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 	}
 
 	for _, ch := range ctx.Changes {
-		if (ch.Type != "aws_db_instance" && ch.Type != "aws_instance") || !isDeleteOnlyChange(ch) {
+		if !isWorkloadResourceType(ch.Type) || !isDeleteOnlyChange(ch) {
 			continue
 		}
 		beforePub, beforeReason := attrsShowPublicWorkload(ch.Type, ch.Before)
@@ -746,7 +889,9 @@ func (ttDrift002) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 		}, nil
 	}
 
+	liveTopo := topologyFor(ctx, ctx.Live)
 	liveAttachments := buildSGAttachments(ctx, ctx.Live)
+	policy := effectivePortPolicy(ctx)
 	var findings []model.Finding
 	managedCount := 0
 	seenSGKeys := make(map[string]struct{})
@@ -777,22 +922,37 @@ func (ttDrift002) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 			if hasKey(seenRules, ruleKey) || hasKey(knownRuleKeys, ruleKey) {
 				continue
 			}
-			broad, sensitive, wildcard, _ := classifyRuleRisk(rule)
+			broad, sensitive, wildcard, _, expandedRules := classifyRuleRiskExpanded(liveTopo, policy, rule)
 			if !broad && !sensitive {
 				continue
 			}
 			seenRules[ruleKey] = struct{}{}
 
 			severity := model.SeverityHigh
-			runtimeMatched, runtimeMsg := shadowRuleRuntimeEvidence(ctx, attached, rule)
+			runtimeMatched, runtimeMsg := shadowRuleRuntimeEvidence(ctx, attached, expandedRules...)
 			if runtimeMatched {
 				severity = model.SeverityCritical
+			}
+
+			liveNote := "shadow rule absent from declared and state"
+			if rule.TargetType == "prefix_list" {
+				var expCIDRs []string
+				for _, er := range expandedRules {
+					if er.TargetType == "cidr_v4" || er.TargetType == "cidr_v6" {
+						expCIDRs = append(expCIDRs, er.CanonicalTarget)
+					}
+				}
+				if len(expCIDRs) > 0 {
+					slices.Sort(expCIDRs)
+					expCIDRs = slices.Compact(expCIDRs)
+					liveNote += fmt.Sprintf("; expands to [%s]", strings.Join(expCIDRs, ", "))
+				}
 			}
 
 			ev := model.EvidenceBundle{
 				Declared: sgRuleLayerEvidence(ctx, ctx.Declared, liveSG, ruleKey, ""),
 				State:    sgRuleLayerEvidence(ctx, ctx.State, liveSG, ruleKey, ""),
-				Live:     sgRuleLayerEvidence(ctx, ctx.Live, liveSG, ruleKey, "shadow rule absent from declared and state"),
+				Live:     sgRuleLayerEvidence(ctx, ctx.Live, liveSG, ruleKey, liveNote),
 				Runtime:  runtimeMsg,
 			}
 
@@ -898,8 +1058,19 @@ func (ttDrift003) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 		var causes []string
 		if strings.EqualFold(liveW.Kind, "rds") && !declW.PubliclyAccessible && liveW.PubliclyAccessible {
 			causes = append(causes, "publicly_accessible changed from false to true")
+		} else if strings.EqualFold(liveW.Kind, "eks") {
+			if !declW.EndpointPublicAccess && liveW.EndpointPublicAccess {
+				causes = append(causes, "endpoint_public_access changed from false to true")
+			} else if liveW.EndpointPublicAccess {
+				cidrs := slices.Clone(liveW.PublicAccessCIDRs)
+				slices.Sort(cidrs)
+				causes = append(causes, fmt.Sprintf("public_access_cidrs broadened to [%s]", strings.Join(cidrs, ", ")))
+			}
 		} else if !declExp.HasPublicAddressing && liveExp.HasPublicAddressing {
 			causes = append(causes, fmt.Sprintf("public addressing added (%s)", strings.Join(liveExp.PublicAddressingReasons, ", ")))
+		}
+		if len(declExp.LoadBalancerPaths) == 0 && len(liveExp.LoadBalancerPaths) > 0 {
+			causes = append(causes, fmt.Sprintf("internet-facing load balancer exposure added (%s)", formatLBPathEvidence(liveExp.LoadBalancerPaths[0])))
 		}
 		if !declExp.HasPublicSubnet && liveExp.HasPublicSubnet {
 			routeStr := formatPublicRoutes(liveExp)
@@ -916,6 +1087,13 @@ func (ttDrift003) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 			liveSuffix = "drift cause: " + strings.Join(causes, "; ")
 		}
 
+		remediation := fmt.Sprintf("Remove the out-of-band public IP, publicly_accessible flag, or Internet Gateway route exposing %s so live AWS matches Terraform.", wKey)
+		if strings.EqualFold(liveW.Kind, "eks") {
+			remediation = fmt.Sprintf("Set endpoint_public_access = false or restore restricted public_access_cidrs on %s so live AWS matches Terraform.", wKey)
+		} else if len(declExp.LoadBalancerPaths) == 0 && len(liveExp.LoadBalancerPaths) > 0 {
+			remediation = fmt.Sprintf("Remove or internalize the out-of-band load balancer exposure on %s so live AWS matches Terraform.", wKey)
+		}
+
 		findings = append(findings, model.Finding{
 			ID:                 "TT-DRIFT-003",
 			Title:              fmt.Sprintf("Unmanaged public exposure drift on %s", wKey),
@@ -925,7 +1103,7 @@ func (ttDrift003) Evaluate(ctx *EvalContext) (model.CheckResult, []model.Finding
 			RelatedFindings:    []string{},
 			Resource:           ref,
 			Evidence:           buildWorkloadExposureEvidence(ctx, declW, liveSuffix),
-			Remediation:        fmt.Sprintf("Remove the out-of-band public IP, publicly_accessible flag, or Internet Gateway route exposing %s so live AWS matches Terraform.", wKey),
+			Remediation:        remediation,
 			MatchWorkloadKey:   wKey,
 			MatchResourceKey:   wKey,
 		})

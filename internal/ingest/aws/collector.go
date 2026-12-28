@@ -12,6 +12,11 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
+	"github.com/aws/aws-sdk-go-v2/service/ecs"
+	ecstypes "github.com/aws/aws-sdk-go-v2/service/ecs/types"
+	"github.com/aws/aws-sdk-go-v2/service/eks"
+	"github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2"
+	elbv2types "github.com/aws/aws-sdk-go-v2/service/elasticloadbalancingv2/types"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 
@@ -100,8 +105,15 @@ func Collect(ctx context.Context, c *Clients, opts CollectOptions) (*CollectResu
 	collectSubnets(ctx, c.EC2, vpcFilters, snap, recordErr)
 	collectInternetGateways(ctx, c.EC2, igwFilters, scoped, vpcFilterSet, snap, recordErr)
 	collectRouteTables(ctx, c.EC2, vpcFilters, snap, recordErr)
+	ec2Extras := c.ec2Extras()
+	if ec2Extras != nil {
+		collectNetworkAcls(ctx, ec2Extras, vpcFilters, scoped, vpcFilterSet, snap, recordErr)
+	}
 	collectSecurityGroups(ctx, c.EC2, vpcFilters, snap, recordErr)
 	collectSecurityGroupRules(ctx, c.EC2, scoped, snap, recordErr)
+	if ec2Extras != nil {
+		collectManagedPrefixLists(ctx, ec2Extras, snap, recordErr)
+	}
 	collectInstances(ctx, c.EC2, vpcFilters, snap, recordErr)
 	rawENIs := collectNetworkInterfaces(ctx, c.EC2, vpcFilters, snap, recordErr)
 	collectAddresses(ctx, c.EC2, scoped, rawENIs, snap, recordErr)
@@ -110,6 +122,15 @@ func Collect(ctx context.Context, c *Clients, opts CollectOptions) (*CollectResu
 	collectDBSubnetGroups(ctx, c.RDS, scoped, vpcFilterSet, snap, recordErr)
 	collectDBInstances(ctx, c.RDS, scoped, vpcFilterSet, snap, recordErr)
 	resolveRDSENIs(snap, rawENIs)
+	if c.ELBv2 != nil {
+		collectELBv2(ctx, c.ELBv2, scoped, vpcFilterSet, snap, recordErr)
+	}
+	if c.ECS != nil {
+		collectECS(ctx, c.ECS, scoped, vpcFilterSet, rawENIs, snap, recordErr)
+	}
+	if c.EKS != nil {
+		collectEKS(ctx, c.EKS, scoped, vpcFilterSet, snap, recordErr)
+	}
 
 	return res, nil
 }
@@ -1176,6 +1197,965 @@ func resolveRDSENIs(snap *model.LayerSnapshot, rawENIs map[string]rawENI) {
 			w.ENIMatchConfidence = "ambiguous"
 		}
 	}
+}
+
+const (
+	maxPrefixListDescribeBatch = 100
+	maxECSDescribeServices     = 10
+	maxECSDescribeTasks        = 100
+)
+
+func collectNetworkAcls(ctx context.Context, client EC2ExtrasClient, filters []ec2types.Filter, scoped bool, vpcFilterSet map[string]struct{}, snap *model.LayerSnapshot, recordErr func(string, string, error)) {
+	var token *string
+	for {
+		out, err := client.DescribeNetworkAcls(ctx, &ec2.DescribeNetworkAclsInput{
+			Filters:   filters,
+			NextToken: token,
+		})
+		if err != nil {
+			recordErr("ec2", "ec2:DescribeNetworkAcls", err)
+			return
+		}
+		if out == nil {
+			return
+		}
+		for _, acl := range out.NetworkAcls {
+			id := strings.TrimSpace(aws.ToString(acl.NetworkAclId))
+			if id == "" {
+				continue
+			}
+			vpcID := strings.TrimSpace(aws.ToString(acl.VpcId))
+			if scoped && vpcID != "" {
+				if _, ok := vpcFilterSet[vpcID]; !ok {
+					continue
+				}
+			}
+			var subnetKeys []string
+			for _, assoc := range acl.Associations {
+				if sid := strings.TrimSpace(aws.ToString(assoc.SubnetId)); sid != "" {
+					subnetKeys = append(subnetKeys, sid)
+				}
+			}
+			var ingressRules, egressRules []model.NACLRule
+			for _, entry := range acl.Entries {
+				rawCIDR := firstNonEmpty(aws.ToString(entry.CidrBlock), aws.ToString(entry.Ipv6CidrBlock))
+				if rawCIDR == "" {
+					continue
+				}
+				if norm, err := model.NormalizeCIDR(rawCIDR); err == nil {
+					rawCIDR = norm
+				}
+				action := strings.ToLower(strings.TrimSpace(string(entry.RuleAction)))
+				if action == "" {
+					continue
+				}
+				proto := model.NormalizeProtocol(aws.ToString(entry.Protocol))
+				fromPort, toPort := 0, 65535
+				if entry.PortRange != nil && proto != "all" && (entry.PortRange.From != nil || entry.PortRange.To != nil) {
+					fromPort = int(aws.ToInt32(entry.PortRange.From))
+					toPort = int(aws.ToInt32(entry.PortRange.To))
+				}
+				egress := aws.ToBool(entry.Egress)
+				rule := model.NACLRule{
+					RuleNumber: int(aws.ToInt32(entry.RuleNumber)),
+					Protocol:   proto,
+					FromPort:   fromPort,
+					ToPort:     toPort,
+					CIDR:       rawCIDR,
+					Action:     action,
+					Egress:     egress,
+				}
+				if egress {
+					egressRules = append(egressRules, rule)
+				} else {
+					ingressRules = append(ingressRules, rule)
+				}
+			}
+			sortNACLRules(ingressRules)
+			sortNACLRules(egressRules)
+
+			snap.NetworkACLs[id] = &model.NetworkACL{
+				LogicalKey:   id,
+				CloudID:      id,
+				VPCKey:       vpcID,
+				IsDefault:    aws.ToBool(acl.IsDefault),
+				SubnetKeys:   dedupeSortStrings(subnetKeys),
+				IngressRules: ingressRules,
+				EgressRules:  egressRules,
+				OriginLayer:  model.LayerLive,
+			}
+		}
+		next, ok := nextPageToken(token, out.NextToken)
+		if !ok {
+			if repeatedToken(token, out.NextToken) {
+				recordErr("ec2", "ec2:DescribeNetworkAcls", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+			}
+			return
+		}
+		token = next
+	}
+}
+
+func sortNACLRules(rules []model.NACLRule) {
+	slices.SortFunc(rules, func(a, b model.NACLRule) int {
+		if c := cmp.Compare(a.RuleNumber, b.RuleNumber); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.CIDR, b.CIDR); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Protocol, b.Protocol); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.FromPort, b.FromPort); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.ToPort, b.ToPort); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Action, b.Action)
+	})
+}
+
+type prefixListMeta struct {
+	name          string
+	addressFamily string
+}
+
+func collectManagedPrefixLists(ctx context.Context, client EC2ExtrasClient, snap *model.LayerSnapshot, recordErr func(string, string, error)) {
+	var rawIDs []string
+	for _, sg := range snap.SecurityGroups {
+		if sg == nil {
+			continue
+		}
+		for _, rule := range sg.IngressRules {
+			if rule.TargetType != "prefix_list" {
+				continue
+			}
+			if id := strings.TrimSpace(rule.CanonicalTarget); id != "" {
+				rawIDs = append(rawIDs, id)
+			}
+		}
+	}
+	plIDs := dedupeSortStrings(rawIDs)
+	if len(plIDs) == 0 {
+		return
+	}
+
+	metaByID := make(map[string]prefixListMeta, len(plIDs))
+	describeDenied := false
+	for i := 0; i < len(plIDs) && !describeDenied; i += maxPrefixListDescribeBatch {
+		end := min(i+maxPrefixListDescribeBatch, len(plIDs))
+		batch := plIDs[i:end]
+		var token *string
+		for {
+			out, err := client.DescribeManagedPrefixLists(ctx, &ec2.DescribeManagedPrefixListsInput{
+				PrefixListIds: batch,
+				NextToken:     token,
+			})
+			if err != nil {
+				recordErr("ec2", "ec2:DescribeManagedPrefixLists", err)
+				if isAccessDenied(err) {
+					describeDenied = true
+				}
+				break
+			}
+			if out == nil {
+				break
+			}
+			for _, pl := range out.PrefixLists {
+				id := strings.TrimSpace(aws.ToString(pl.PrefixListId))
+				if id == "" {
+					continue
+				}
+				metaByID[id] = prefixListMeta{
+					name:          strings.TrimSpace(aws.ToString(pl.PrefixListName)),
+					addressFamily: strings.TrimSpace(aws.ToString(pl.AddressFamily)),
+				}
+			}
+			next, ok := nextPageToken(token, out.NextToken)
+			if !ok {
+				if repeatedToken(token, out.NextToken) {
+					recordErr("ec2", "ec2:DescribeManagedPrefixLists", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+				}
+				break
+			}
+			token = next
+		}
+	}
+
+	for _, plID := range plIDs {
+		var cidrs []string
+		var token *string
+		entriesOK := true
+		for {
+			out, err := client.GetManagedPrefixListEntries(ctx, &ec2.GetManagedPrefixListEntriesInput{
+				PrefixListId: aws.String(plID),
+				NextToken:    token,
+			})
+			if err != nil {
+				recordErr("ec2", "ec2:GetManagedPrefixListEntries", err)
+				if isAccessDenied(err) {
+					return
+				}
+				entriesOK = false
+				break
+			}
+			if out == nil {
+				break
+			}
+			for _, entry := range out.Entries {
+				raw := strings.TrimSpace(aws.ToString(entry.Cidr))
+				if raw == "" {
+					continue
+				}
+				if norm, err := model.NormalizeCIDR(raw); err == nil {
+					raw = norm
+				}
+				cidrs = append(cidrs, raw)
+			}
+			next, ok := nextPageToken(token, out.NextToken)
+			if !ok {
+				if repeatedToken(token, out.NextToken) {
+					recordErr("ec2", "ec2:GetManagedPrefixListEntries", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+					entriesOK = false
+				}
+				break
+			}
+			token = next
+		}
+		if !entriesOK {
+			continue
+		}
+		meta := metaByID[plID]
+		snap.ManagedPrefixLists[plID] = &model.ManagedPrefixList{
+			LogicalKey:    plID,
+			CloudID:       plID,
+			Name:          meta.name,
+			AddressFamily: meta.addressFamily,
+			CIDRs:         dedupeSortStrings(cidrs),
+			OriginLayer:   model.LayerLive,
+		}
+	}
+}
+
+func collectELBv2(ctx context.Context, client ELBv2Client, scoped bool, vpcFilterSet map[string]struct{}, snap *model.LayerSnapshot, recordErr func(string, string, error)) {
+	var lbMarker *string
+	for {
+		out, err := client.DescribeLoadBalancers(ctx, &elasticloadbalancingv2.DescribeLoadBalancersInput{
+			Marker: lbMarker,
+		})
+		if err != nil {
+			recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeLoadBalancers", err)
+			break
+		}
+		if out == nil {
+			break
+		}
+		for _, lb := range out.LoadBalancers {
+			arn := strings.TrimSpace(aws.ToString(lb.LoadBalancerArn))
+			if arn == "" {
+				continue
+			}
+			lbType := strings.ToLower(strings.TrimSpace(string(lb.Type)))
+			if lbType != "application" && lbType != "network" {
+				continue
+			}
+			vpcID := strings.TrimSpace(aws.ToString(lb.VpcId))
+			if scoped {
+				if _, ok := vpcFilterSet[vpcID]; !ok {
+					continue
+				}
+			}
+			var subnetKeys []string
+			for _, az := range lb.AvailabilityZones {
+				if sid := strings.TrimSpace(aws.ToString(az.SubnetId)); sid != "" {
+					subnetKeys = append(subnetKeys, sid)
+				}
+			}
+			snap.LoadBalancers[arn] = &model.LoadBalancer{
+				LogicalKey:        arn,
+				CloudID:           arn,
+				Name:              strings.TrimSpace(aws.ToString(lb.LoadBalancerName)),
+				Type:              lbType,
+				Scheme:            strings.ToLower(strings.TrimSpace(string(lb.Scheme))),
+				VPCKey:            vpcID,
+				SubnetKeys:        dedupeSortStrings(subnetKeys),
+				SecurityGroupKeys: dedupeSortStrings(lb.SecurityGroups),
+				DNSName:           strings.TrimSpace(aws.ToString(lb.DNSName)),
+				OriginLayer:       model.LayerLive,
+			}
+		}
+		next, ok := nextPageToken(lbMarker, out.NextMarker)
+		if !ok {
+			if repeatedToken(lbMarker, out.NextMarker) {
+				recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeLoadBalancers", fmt.Errorf("repeated pagination marker %q", aws.ToString(out.NextMarker)))
+			}
+			break
+		}
+		lbMarker = next
+	}
+
+	listenersDenied := false
+	rulesDenied := false
+	for _, lbARN := range slices.Sorted(maps.Keys(snap.LoadBalancers)) {
+		if listenersDenied {
+			break
+		}
+		lb := snap.LoadBalancers[lbARN]
+		var lMarker *string
+		for {
+			out, err := client.DescribeListeners(ctx, &elasticloadbalancingv2.DescribeListenersInput{
+				LoadBalancerArn: aws.String(lbARN),
+				Marker:          lMarker,
+			})
+			if err != nil {
+				recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeListeners", err)
+				if isAccessDenied(err) {
+					listenersDenied = true
+				}
+				break
+			}
+			if out == nil {
+				break
+			}
+			for _, l := range out.Listeners {
+				lARN := strings.TrimSpace(aws.ToString(l.ListenerArn))
+				if lARN == "" {
+					continue
+				}
+				defaultTGs := extractForwardTargetGroups(l.DefaultActions)
+				var ruleTGs []string
+				if !rulesDenied {
+					var rMarker *string
+					for {
+						rOut, rErr := client.DescribeRules(ctx, &elasticloadbalancingv2.DescribeRulesInput{
+							ListenerArn: aws.String(lARN),
+							Marker:      rMarker,
+						})
+						if rErr != nil {
+							recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeRules", rErr)
+							if isAccessDenied(rErr) {
+								rulesDenied = true
+							}
+							break
+						}
+						if rOut == nil {
+							break
+						}
+						for _, rule := range rOut.Rules {
+							tgs := extractForwardTargetGroups(rule.Actions)
+							if aws.ToBool(rule.IsDefault) {
+								defaultTGs = append(defaultTGs, tgs...)
+							} else {
+								ruleTGs = append(ruleTGs, tgs...)
+							}
+						}
+						nextR, okR := nextPageToken(rMarker, rOut.NextMarker)
+						if !okR {
+							if repeatedToken(rMarker, rOut.NextMarker) {
+								recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeRules", fmt.Errorf("repeated pagination marker %q", aws.ToString(rOut.NextMarker)))
+							}
+							break
+						}
+						rMarker = nextR
+					}
+				}
+				lb.Listeners = append(lb.Listeners, model.LBListener{
+					LogicalKey:             lARN,
+					CloudID:                lARN,
+					Port:                   int(aws.ToInt32(l.Port)),
+					Protocol:               strings.ToUpper(strings.TrimSpace(string(l.Protocol))),
+					DefaultTargetGroupKeys: dedupeSortStrings(defaultTGs),
+					RuleTargetGroupKeys:    dedupeSortStrings(ruleTGs),
+				})
+			}
+			nextL, okL := nextPageToken(lMarker, out.NextMarker)
+			if !okL {
+				if repeatedToken(lMarker, out.NextMarker) {
+					recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeListeners", fmt.Errorf("repeated pagination marker %q", aws.ToString(out.NextMarker)))
+				}
+				break
+			}
+			lMarker = nextL
+		}
+		slices.SortFunc(lb.Listeners, func(a, b model.LBListener) int {
+			if c := cmp.Compare(a.Port, b.Port); c != 0 {
+				return c
+			}
+			if c := cmp.Compare(a.Protocol, b.Protocol); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.CloudID, b.CloudID)
+		})
+	}
+
+	var tgMarker *string
+	for {
+		out, err := client.DescribeTargetGroups(ctx, &elasticloadbalancingv2.DescribeTargetGroupsInput{
+			Marker: tgMarker,
+		})
+		if err != nil {
+			recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeTargetGroups", err)
+			return
+		}
+		if out == nil {
+			break
+		}
+		for _, tg := range out.TargetGroups {
+			arn := strings.TrimSpace(aws.ToString(tg.TargetGroupArn))
+			if arn == "" {
+				continue
+			}
+			vpcID := strings.TrimSpace(aws.ToString(tg.VpcId))
+			if scoped {
+				if _, ok := vpcFilterSet[vpcID]; !ok {
+					continue
+				}
+			}
+			snap.TargetGroups[arn] = &model.TargetGroup{
+				LogicalKey:  arn,
+				CloudID:     arn,
+				Name:        strings.TrimSpace(aws.ToString(tg.TargetGroupName)),
+				VPCKey:      vpcID,
+				Port:        int(aws.ToInt32(tg.Port)),
+				Protocol:    strings.ToUpper(strings.TrimSpace(string(tg.Protocol))),
+				TargetType:  strings.ToLower(strings.TrimSpace(string(tg.TargetType))),
+				OriginLayer: model.LayerLive,
+			}
+		}
+		next, ok := nextPageToken(tgMarker, out.NextMarker)
+		if !ok {
+			if repeatedToken(tgMarker, out.NextMarker) {
+				recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeTargetGroups", fmt.Errorf("repeated pagination marker %q", aws.ToString(out.NextMarker)))
+			}
+			break
+		}
+		tgMarker = next
+	}
+
+	for _, tgARN := range slices.Sorted(maps.Keys(snap.TargetGroups)) {
+		out, err := client.DescribeTargetHealth(ctx, &elasticloadbalancingv2.DescribeTargetHealthInput{
+			TargetGroupArn: aws.String(tgARN),
+		})
+		if err != nil {
+			recordErr("elasticloadbalancing", "elasticloadbalancing:DescribeTargetHealth", err)
+			if isAccessDenied(err) {
+				return
+			}
+			continue
+		}
+		if out == nil {
+			continue
+		}
+		tg := snap.TargetGroups[tgARN]
+		seen := make(map[model.LBTarget]struct{}, len(out.TargetHealthDescriptions))
+		targets := make([]model.LBTarget, 0, len(out.TargetHealthDescriptions))
+		for _, desc := range out.TargetHealthDescriptions {
+			if desc.Target == nil {
+				continue
+			}
+			id := strings.TrimSpace(aws.ToString(desc.Target.Id))
+			if id == "" {
+				continue
+			}
+			target := model.LBTarget{
+				ID:   id,
+				Port: int(aws.ToInt32(desc.Target.Port)),
+			}
+			if _, ok := seen[target]; ok {
+				continue
+			}
+			seen[target] = struct{}{}
+			targets = append(targets, target)
+		}
+		slices.SortFunc(targets, func(a, b model.LBTarget) int {
+			if c := cmp.Compare(a.ID, b.ID); c != 0 {
+				return c
+			}
+			return cmp.Compare(a.Port, b.Port)
+		})
+		tg.Targets = targets
+	}
+}
+
+func extractForwardTargetGroups(actions []elbv2types.Action) []string {
+	var out []string
+	for _, action := range actions {
+		if !strings.EqualFold(strings.TrimSpace(string(action.Type)), string(elbv2types.ActionTypeEnumForward)) {
+			continue
+		}
+		if tgARN := strings.TrimSpace(aws.ToString(action.TargetGroupArn)); tgARN != "" {
+			out = append(out, tgARN)
+		}
+		if action.ForwardConfig != nil {
+			for _, tuple := range action.ForwardConfig.TargetGroups {
+				if tgARN := strings.TrimSpace(aws.ToString(tuple.TargetGroupArn)); tgARN != "" {
+					out = append(out, tgARN)
+				}
+			}
+		}
+	}
+	return out
+}
+
+func collectECS(ctx context.Context, client ECSClient, scoped bool, vpcFilterSet map[string]struct{}, rawENIs map[string]rawENI, snap *model.LayerSnapshot, recordErr func(string, string, error)) {
+	var rawClusterARNs []string
+	var cToken *string
+	for {
+		out, err := client.ListClusters(ctx, &ecs.ListClustersInput{
+			NextToken: cToken,
+		})
+		if err != nil {
+			recordErr("ecs", "ecs:ListClusters", err)
+			return
+		}
+		if out == nil {
+			break
+		}
+		rawClusterARNs = append(rawClusterARNs, out.ClusterArns...)
+		next, ok := nextPageToken(cToken, out.NextToken)
+		if !ok {
+			if repeatedToken(cToken, out.NextToken) {
+				recordErr("ecs", "ecs:ListClusters", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+			}
+			break
+		}
+		cToken = next
+	}
+	clusterARNs := dedupeSortStrings(rawClusterARNs)
+	if len(clusterARNs) == 0 {
+		return
+	}
+
+	describeServicesDenied := false
+	listTasksDenied := false
+	describeTasksDenied := false
+
+	for _, clusterARN := range clusterARNs {
+		var rawServiceARNs []string
+		var sToken *string
+		for {
+			out, err := client.ListServices(ctx, &ecs.ListServicesInput{
+				Cluster:   aws.String(clusterARN),
+				NextToken: sToken,
+			})
+			if err != nil {
+				recordErr("ecs", "ecs:ListServices", err)
+				if isAccessDenied(err) {
+					return
+				}
+				break
+			}
+			if out == nil {
+				break
+			}
+			rawServiceARNs = append(rawServiceARNs, out.ServiceArns...)
+			next, ok := nextPageToken(sToken, out.NextToken)
+			if !ok {
+				if repeatedToken(sToken, out.NextToken) {
+					recordErr("ecs", "ecs:ListServices", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+				}
+				break
+			}
+			sToken = next
+		}
+		serviceARNs := dedupeSortStrings(rawServiceARNs)
+		if len(serviceARNs) == 0 || describeServicesDenied {
+			continue
+		}
+
+		var described []ecstypes.Service
+		for i := 0; i < len(serviceARNs); i += maxECSDescribeServices {
+			end := min(i+maxECSDescribeServices, len(serviceARNs))
+			out, err := client.DescribeServices(ctx, &ecs.DescribeServicesInput{
+				Cluster:  aws.String(clusterARN),
+				Services: serviceARNs[i:end],
+			})
+			if err != nil {
+				recordErr("ecs", "ecs:DescribeServices", err)
+				if isAccessDenied(err) {
+					describeServicesDenied = true
+					break
+				}
+				continue
+			}
+			if out == nil {
+				continue
+			}
+			described = append(described, out.Services...)
+		}
+		slices.SortFunc(described, func(a, b ecstypes.Service) int {
+			ka := firstNonEmpty(aws.ToString(a.ServiceArn), aws.ToString(a.ServiceName))
+			kb := firstNonEmpty(aws.ToString(b.ServiceArn), aws.ToString(b.ServiceName))
+			return cmp.Compare(ka, kb)
+		})
+
+		for _, svc := range described {
+			if strings.EqualFold(strings.TrimSpace(aws.ToString(svc.Status)), "INACTIVE") {
+				continue
+			}
+			hasAwsvpc := svc.NetworkConfiguration != nil && svc.NetworkConfiguration.AwsvpcConfiguration != nil
+			hasLBs := len(svc.LoadBalancers) > 0
+			if !hasAwsvpc && !hasLBs {
+				continue
+			}
+
+			svcARN := strings.TrimSpace(aws.ToString(svc.ServiceArn))
+			svcName := strings.TrimSpace(aws.ToString(svc.ServiceName))
+			key := firstNonEmpty(svcARN, svcName)
+			if key == "" {
+				continue
+			}
+
+			var subnetKeys, sgKeys []string
+			var associatePublicIP *bool
+			if hasAwsvpc {
+				cfg := svc.NetworkConfiguration.AwsvpcConfiguration
+				subnetKeys = dedupeSortStrings(cfg.Subnets)
+				sgKeys = dedupeSortStrings(cfg.SecurityGroups)
+				switch strings.ToUpper(strings.TrimSpace(string(cfg.AssignPublicIp))) {
+				case string(ecstypes.AssignPublicIpEnabled):
+					v := true
+					associatePublicIP = &v
+				case string(ecstypes.AssignPublicIpDisabled):
+					v := false
+					associatePublicIP = &v
+				}
+			}
+
+			var tgKeys []string
+			var containerPorts []int
+			for _, lb := range svc.LoadBalancers {
+				if tgARN := strings.TrimSpace(aws.ToString(lb.TargetGroupArn)); tgARN != "" {
+					tgKeys = append(tgKeys, tgARN)
+				}
+				if p := int(aws.ToInt32(lb.ContainerPort)); p > 0 {
+					containerPorts = append(containerPorts, p)
+				}
+			}
+			tgKeys = dedupeSortStrings(tgKeys)
+			containerPorts = dedupeSortInts(containerPorts)
+
+			vpcID := resolveECSVPCID(subnetKeys, tgKeys, snap)
+			if scoped {
+				if vpcID != "" {
+					if _, ok := vpcFilterSet[vpcID]; !ok {
+						continue
+					}
+				} else if hasAwsvpc && len(snap.Subnets) > 0 {
+					// All scoped VPC subnets are known in snap.Subnets and none matched this service.
+					continue
+				}
+			}
+
+			var resolvedENIs []model.ENI
+			var ipv6s []string
+			publicIP := ""
+			svcQueryName := firstNonEmpty(svcName, ecsShortName(svcARN))
+			if !listTasksDenied && svcQueryName != "" {
+				taskENIs := collectECSTaskENIs(ctx, client, clusterARN, svcQueryName, &listTasksDenied, &describeTasksDenied, recordErr)
+				for _, eniID := range taskENIs {
+					re, ok := rawENIs[eniID]
+					if !ok {
+						continue
+					}
+					resolvedENIs = append(resolvedENIs, re.eni)
+					if vpcID == "" && re.vpcID != "" {
+						vpcID = re.vpcID
+					}
+					if re.eni.SubnetID != "" {
+						subnetKeys = append(subnetKeys, re.eni.SubnetID)
+					}
+					if len(re.eni.SecurityGroupIDs) > 0 {
+						sgKeys = append(sgKeys, re.eni.SecurityGroupIDs...)
+					}
+					if len(re.eni.IPv6Addresses) > 0 {
+						ipv6s = append(ipv6s, re.eni.IPv6Addresses...)
+					}
+					if publicIP == "" && re.eni.PublicIP != "" {
+						publicIP = re.eni.PublicIP
+					}
+				}
+			}
+
+			if scoped {
+				if vpcID != "" {
+					if _, ok := vpcFilterSet[vpcID]; !ok {
+						continue
+					}
+				} else if len(resolvedENIs) == 0 {
+					continue
+				}
+			}
+
+			confidence := "none"
+			if len(resolvedENIs) > 0 {
+				confidence = "exact"
+			}
+
+			var pubReasons []string
+			if publicIP != "" {
+				pubReasons = append(pubReasons, "public_ip")
+			}
+			if associatePublicIP != nil && *associatePublicIP {
+				pubReasons = append(pubReasons, "associate_public_ip_address")
+			}
+			hasPublicV6 := hasPublicIP(ipv6s)
+			for _, eni := range resolvedENIs {
+				if eni.PublicIP != "" {
+					pubReasons = append(pubReasons, "eni_public_ip")
+				}
+				if hasPublicIP(eni.IPv6Addresses) {
+					hasPublicV6 = true
+				}
+			}
+			if hasPublicV6 {
+				pubReasons = append(pubReasons, "ipv6_address")
+			}
+			pubReasons = dedupeSortStrings(pubReasons)
+
+			clusterName := ecsShortName(firstNonEmpty(aws.ToString(svc.ClusterArn), clusterARN))
+			snap.Workloads[key] = &model.Workload{
+				LogicalKey:         key,
+				CloudID:            key,
+				Kind:               "ecs",
+				VPCKey:             vpcID,
+				SubnetKeys:         dedupeSortStrings(subnetKeys),
+				AttachedSGKeys:     dedupeSortStrings(sgKeys),
+				ResolvedENIs:       resolvedENIs,
+				ENIMatchConfidence: confidence,
+				AssociatePublicIP:  associatePublicIP,
+				PublicIP:           publicIP,
+				IPv6Addresses:      dedupeSortStrings(ipv6s),
+				ClusterName:        clusterName,
+				TargetGroupKeys:    tgKeys,
+				ContainerPorts:     containerPorts,
+				PublicAddressing: model.PublicAddressing{
+					HasPublic: len(pubReasons) > 0,
+					Reasons:   pubReasons,
+				},
+				OriginLayer: model.LayerLive,
+			}
+		}
+	}
+}
+
+func resolveECSVPCID(subnetKeys, tgKeys []string, snap *model.LayerSnapshot) string {
+	for _, sid := range subnetKeys {
+		if sub, ok := snap.Subnets[sid]; ok && sub != nil && strings.TrimSpace(sub.VPCKey) != "" {
+			return strings.TrimSpace(sub.VPCKey)
+		}
+	}
+	for _, tgARN := range tgKeys {
+		if tg, ok := snap.TargetGroups[tgARN]; ok && tg != nil && strings.TrimSpace(tg.VPCKey) != "" {
+			return strings.TrimSpace(tg.VPCKey)
+		}
+	}
+	return ""
+}
+
+func collectECSTaskENIs(ctx context.Context, client ECSClient, clusterARN, serviceName string, listDenied, describeDenied *bool, recordErr func(string, string, error)) []string {
+	var rawTaskARNs []string
+	var tToken *string
+	for {
+		out, err := client.ListTasks(ctx, &ecs.ListTasksInput{
+			Cluster:       aws.String(clusterARN),
+			ServiceName:   aws.String(serviceName),
+			DesiredStatus: ecstypes.DesiredStatusRunning,
+			NextToken:     tToken,
+		})
+		if err != nil {
+			recordErr("ecs", "ecs:ListTasks", err)
+			if isAccessDenied(err) {
+				*listDenied = true
+			}
+			return nil
+		}
+		if out == nil {
+			break
+		}
+		rawTaskARNs = append(rawTaskARNs, out.TaskArns...)
+		next, ok := nextPageToken(tToken, out.NextToken)
+		if !ok {
+			if repeatedToken(tToken, out.NextToken) {
+				recordErr("ecs", "ecs:ListTasks", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+			}
+			break
+		}
+		tToken = next
+	}
+	taskARNs := dedupeSortStrings(rawTaskARNs)
+	if len(taskARNs) == 0 || *describeDenied {
+		return nil
+	}
+
+	var eniIDs []string
+	for i := 0; i < len(taskARNs); i += maxECSDescribeTasks {
+		end := min(i+maxECSDescribeTasks, len(taskARNs))
+		out, err := client.DescribeTasks(ctx, &ecs.DescribeTasksInput{
+			Cluster: aws.String(clusterARN),
+			Tasks:   taskARNs[i:end],
+		})
+		if err != nil {
+			recordErr("ecs", "ecs:DescribeTasks", err)
+			if isAccessDenied(err) {
+				*describeDenied = true
+				break
+			}
+			continue
+		}
+		if out == nil {
+			continue
+		}
+		for _, task := range out.Tasks {
+			for _, att := range task.Attachments {
+				if !strings.EqualFold(strings.TrimSpace(aws.ToString(att.Type)), "ElasticNetworkInterface") {
+					continue
+				}
+				for _, kv := range att.Details {
+					if strings.EqualFold(strings.TrimSpace(aws.ToString(kv.Name)), "networkInterfaceId") {
+						if eniID := strings.TrimSpace(aws.ToString(kv.Value)); eniID != "" {
+							eniIDs = append(eniIDs, eniID)
+						}
+					}
+				}
+			}
+		}
+	}
+	return dedupeSortStrings(eniIDs)
+}
+
+func ecsShortName(arnOrName string) string {
+	trimmed := strings.TrimSpace(arnOrName)
+	if idx := strings.LastIndex(trimmed, "/"); idx >= 0 && idx+1 < len(trimmed) {
+		return trimmed[idx+1:]
+	}
+	return trimmed
+}
+
+func collectEKS(ctx context.Context, client EKSClient, scoped bool, vpcFilterSet map[string]struct{}, snap *model.LayerSnapshot, recordErr func(string, string, error)) {
+	var rawNames []string
+	var token *string
+	for {
+		out, err := client.ListClusters(ctx, &eks.ListClustersInput{
+			NextToken: token,
+		})
+		if err != nil {
+			recordErr("eks", "eks:ListClusters", err)
+			return
+		}
+		if out == nil {
+			break
+		}
+		rawNames = append(rawNames, out.Clusters...)
+		next, ok := nextPageToken(token, out.NextToken)
+		if !ok {
+			if repeatedToken(token, out.NextToken) {
+				recordErr("eks", "eks:ListClusters", fmt.Errorf("repeated pagination token %q", aws.ToString(out.NextToken)))
+			}
+			break
+		}
+		token = next
+	}
+	clusterNames := dedupeSortStrings(rawNames)
+	for _, name := range clusterNames {
+		out, err := client.DescribeCluster(ctx, &eks.DescribeClusterInput{
+			Name: aws.String(name),
+		})
+		if err != nil {
+			recordErr("eks", "eks:DescribeCluster", err)
+			if isAccessDenied(err) {
+				return
+			}
+			continue
+		}
+		if out == nil || out.Cluster == nil {
+			continue
+		}
+		cluster := out.Cluster
+		clusterName := firstNonEmpty(aws.ToString(cluster.Name), name)
+		if clusterName == "" {
+			continue
+		}
+
+		var vpcID string
+		var subnetKeys, sgKeys, publicCIDRs []string
+		var endpointPublic bool
+		if vpcCfg := cluster.ResourcesVpcConfig; vpcCfg != nil {
+			vpcID = strings.TrimSpace(aws.ToString(vpcCfg.VpcId))
+			subnetKeys = dedupeSortStrings(vpcCfg.SubnetIds)
+			sgKeys = append(sgKeys, vpcCfg.SecurityGroupIds...)
+			if csg := strings.TrimSpace(aws.ToString(vpcCfg.ClusterSecurityGroupId)); csg != "" {
+				sgKeys = append(sgKeys, csg)
+			}
+			sgKeys = dedupeSortStrings(sgKeys)
+			endpointPublic = vpcCfg.EndpointPublicAccess
+			for _, raw := range vpcCfg.PublicAccessCidrs {
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "" {
+					continue
+				}
+				if norm, err := model.NormalizeCIDR(trimmed); err == nil {
+					trimmed = norm
+				}
+				publicCIDRs = append(publicCIDRs, trimmed)
+			}
+			publicCIDRs = dedupeSortStrings(publicCIDRs)
+		}
+
+		if scoped {
+			if _, ok := vpcFilterSet[vpcID]; !ok {
+				continue
+			}
+		}
+
+		var pubAddr model.PublicAddressing
+		if endpointPublic {
+			pubAddr = model.PublicAddressing{
+				HasPublic: true,
+				Reasons:   []string{"eks_public_endpoint"},
+			}
+		}
+
+		logicalKey := "eks:" + clusterName
+		snap.Workloads[logicalKey] = &model.Workload{
+			LogicalKey:           logicalKey,
+			CloudID:              clusterName,
+			Kind:                 "eks",
+			VPCKey:               vpcID,
+			SubnetKeys:           subnetKeys,
+			AttachedSGKeys:       sgKeys,
+			ENIMatchConfidence:   "none",
+			Port:                 6443,
+			Endpoint:             strings.TrimSpace(aws.ToString(cluster.Endpoint)),
+			ClusterName:          clusterName,
+			EndpointPublicAccess: endpointPublic,
+			PublicAccessCIDRs:    publicCIDRs,
+			PublicAddressing:     pubAddr,
+			OriginLayer:          model.LayerLive,
+		}
+	}
+}
+
+func dedupeSortInts(values []int) []int {
+	if len(values) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(values))
+	out := make([]int, 0, len(values))
+	for _, v := range values {
+		if _, ok := seen[v]; ok {
+			continue
+		}
+		seen[v] = struct{}{}
+		out = append(out, v)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return out
 }
 
 func ec2Filter(name string, values []string) []ec2types.Filter {

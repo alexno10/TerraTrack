@@ -20,8 +20,17 @@ func Run(opts RunOptions) (*model.Report, int, error) {
 		return nil, model.ExitInvalidInput, err
 	}
 
+	portPolicy := model.DefaultPortPolicy()
+	if opts.Config != nil {
+		var err error
+		portPolicy, err = opts.Config.PortPolicy()
+		if err != nil {
+			return nil, model.ExitInvalidInput, err
+		}
+	}
+
 	required := RequiredChecks(opts)
-	evalCtx, inputs := buildEvalContext(opts)
+	evalCtx, inputs := buildEvalContext(opts, &portPolicy)
 	hasOfflineFlowCoverage := opts.Runtime != nil && len(opts.Runtime.FlowLogCoverage) > 0
 	failedActionsByRule := mapFailedActionsByRule(evalCtx.FailedCollectors, hasOfflineFlowCoverage)
 
@@ -70,9 +79,25 @@ func Run(opts RunOptions) (*model.Report, int, error) {
 
 	findings := deduplicateAndLink(rawFindings)
 
+	if opts.Config != nil {
+		for i := range findings {
+			if sev, ok := opts.Config.OverrideSeverity(findings[i].ID); ok {
+				findings[i].Severity = sev
+			}
+		}
+	}
+
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
+	}
+	nowUTC := nowFn().UTC()
+
+	activeFindings := findings
+	var suppressedFindings []model.SuppressedFinding
+	var warnings []string
+	if opts.Config != nil {
+		activeFindings, suppressedFindings, warnings = opts.Config.ApplySuppressions(findings, nowUTC)
 	}
 
 	rep := &model.Report{
@@ -81,14 +106,16 @@ func Run(opts RunOptions) (*model.Report, int, error) {
 			Name:    "terratrack",
 			Version: opts.ToolVersion,
 		},
-		Timestamp: nowFn().UTC().Format(time.RFC3339),
-		Mode:      string(opts.Mode),
-		Inputs:    inputs,
-		Checks:    checks,
-		Findings:  findings,
+		Timestamp:          nowUTC.Format(time.RFC3339),
+		Mode:               string(opts.Mode),
+		Inputs:             inputs,
+		Checks:             checks,
+		Findings:           activeFindings,
+		SuppressedFindings: suppressedFindings,
+		Warnings:           warnings,
 	}
 	rep.SortDeterministic()
-	rep.Summary = tallySummary(rep.Checks, rep.Findings)
+	rep.Summary = tallySummary(rep.Checks, rep.Findings, len(rep.SuppressedFindings))
 
 	hasFailedRequired := false
 	for _, c := range rep.Checks {
@@ -98,15 +125,22 @@ func Run(opts RunOptions) (*model.Report, int, error) {
 		}
 	}
 
+	failOn := opts.FailOn
+	if failOn == "" && opts.Config != nil {
+		if cfgFailOn, ok := opts.Config.FailOnSeverity(); ok {
+			failOn = cfgFailOn
+		}
+	}
+
 	exitCode := model.ResolveExitCode(model.ExitInputs{
 		HasFailedRequiredCheck: hasFailedRequired,
 		Findings:               rep.Findings,
-		FailOn:                 opts.FailOn,
+		FailOn:                 failOn,
 	})
 	return rep, exitCode, nil
 }
 
-func buildEvalContext(opts RunOptions) (*rules.EvalContext, model.InputsMeta) {
+func buildEvalContext(opts RunOptions, portPolicy *model.PortPolicy) (*rules.EvalContext, model.InputsMeta) {
 	addrByCloudID := make(map[string]string)
 	cloudIDByAddr := make(map[string]string)
 
@@ -179,10 +213,16 @@ func buildEvalContext(opts RunOptions) (*rules.EvalContext, model.InputsMeta) {
 		}
 	}
 
+	configPath := strings.TrimSpace(opts.ConfigPath)
+	if configPath == "" && opts.Config != nil {
+		configPath = strings.TrimSpace(opts.Config.SourcePath)
+	}
+
 	inputs := model.InputsMeta{
 		Plan:            opts.PlanPath,
 		State:           opts.StatePath,
 		StateSource:     stateSource,
+		Config:          configPath,
 		LiveAWS:         liveMeta,
 		RuntimeEvidence: runtimeMeta,
 	}
@@ -199,6 +239,7 @@ func buildEvalContext(opts RunOptions) (*rules.EvalContext, model.InputsMeta) {
 		CloudIDByAddress: cloudIDByAddr,
 		RuntimeMinWindow: opts.RuntimeMinWindow,
 		FailedCollectors: failedCollectors,
+		PortPolicy:       portPolicy,
 	}
 	return ctx, inputs
 }
@@ -281,6 +322,20 @@ func collectorActionAffectsFinding(ruleID, resType, action string, hasRuntime bo
 		"ec2:DescribeSecurityGroupRules",
 		"sts:GetCallerIdentity":
 		return true
+	case "ec2:DescribeNetworkAcls":
+		return ruleID != "TT-DRIFT-002" && resType != "aws_eks_cluster"
+	case "ec2:DescribeManagedPrefixLists", "ec2:GetManagedPrefixListEntries":
+		return resType != "aws_eks_cluster"
+	case "elasticloadbalancing:DescribeLoadBalancers",
+		"elasticloadbalancing:DescribeListeners",
+		"elasticloadbalancing:DescribeRules",
+		"elasticloadbalancing:DescribeTargetGroups",
+		"elasticloadbalancing:DescribeTargetHealth":
+		return resType == "aws_instance" || resType == "aws_ecs_service"
+	case "ecs:ListClusters", "ecs:ListServices", "ecs:DescribeServices", "ecs:ListTasks", "ecs:DescribeTasks":
+		return resType == "aws_ecs_service"
+	case "eks:ListClusters", "eks:DescribeCluster":
+		return resType == "aws_eks_cluster"
 	case "ec2:DescribeFlowLogs":
 		return ruleID == "TT-NET-003"
 	case "rds:DescribeDBInstances", "rds:DescribeDBSubnetGroups":
@@ -307,8 +362,8 @@ func collectorActionAffectsFinding(ruleID, resType, action string, hasRuntime bo
 		case "TT-DRIFT-002":
 			return hasRuntime
 		default:
-			// EC2 static exposure comes from DescribeInstances; RDS ENI resolution depends on DescribeNetworkInterfaces.
-			return resType == "aws_db_instance"
+			// EC2 static exposure comes from DescribeInstances; RDS and ECS ENI resolution depend on DescribeNetworkInterfaces.
+			return resType == "aws_db_instance" || resType == "aws_ecs_service"
 		}
 	default:
 		return true
@@ -431,9 +486,10 @@ func findingsRelated(a, b model.Finding) bool {
 		shareNonEmpty(a.MatchSGKey, b.MatchSGKey)
 }
 
-func tallySummary(checks []model.CheckResult, findings []model.Finding) model.Summary {
+func tallySummary(checks []model.CheckResult, findings []model.Finding, suppressedTotal int) model.Summary {
 	s := model.Summary{
-		FindingsTotal: len(findings),
+		FindingsTotal:   len(findings),
+		SuppressedTotal: suppressedTotal,
 	}
 	for _, f := range findings {
 		switch f.Severity {

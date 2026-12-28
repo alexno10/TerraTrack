@@ -1031,3 +1031,175 @@ func TestAllRules_DeterministicOrder(t *testing.T) {
 		t.Fatalf("AllRules() order mismatch:\ngot:  %v\nwant: %v", got, want)
 	}
 }
+
+func TestV020_DriftPrefixListEKSECSAndPortPolicy(t *testing.T) {
+	t.Run("ClickOps prefix list pointing to broad/public CIDR triggers TT-DRIFT-002", func(t *testing.T) {
+		declared := makeBaseVPCSnapshot(model.LayerDeclared)
+		live := makeBaseVPCSnapshot(model.LayerLive)
+
+		declared.SecurityGroups["sg-app"] = &model.SecurityGroup{
+			LogicalKey:       "sg-app",
+			CloudID:          "sg-app",
+			TerraformAddress: "aws_security_group.app",
+			VPCKey:           "vpc-1",
+			OriginLayer:      model.LayerDeclared,
+		}
+		live.ManagedPrefixLists["pl-open"] = &model.ManagedPrefixList{
+			LogicalKey:    "pl-open",
+			CloudID:       "pl-open123",
+			Name:          "open-internet",
+			AddressFamily: "IPv4",
+			CIDRs:         []string{"0.0.0.0/0"},
+			OriginLayer:   model.LayerLive,
+		}
+		live.ManagedPrefixLists["pl-priv"] = &model.ManagedPrefixList{
+			LogicalKey:    "pl-priv",
+			CloudID:       "pl-priv456",
+			Name:          "narrow-private",
+			AddressFamily: "IPv4",
+			CIDRs:         []string{"10.0.1.0/24"},
+			OriginLayer:   model.LayerLive,
+		}
+		live.SecurityGroups["sg-app"] = &model.SecurityGroup{
+			LogicalKey:  "sg-app",
+			CloudID:     "sg-app",
+			VPCKey:      "vpc-1",
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.IngressRule{
+				{SGKey: "sg-app", Protocol: "tcp", FromPort: 8080, ToPort: 8080, TargetType: "prefix_list", CanonicalTarget: "pl-open123", OriginLayer: model.LayerLive},
+				{SGKey: "sg-app", Protocol: "tcp", FromPort: 8080, ToPort: 8080, TargetType: "prefix_list", CanonicalTarget: "pl-priv456", OriginLayer: model.LayerLive},
+			},
+		}
+
+		ctx := &EvalContext{
+			Declared:         declared,
+			Live:             live,
+			AddressByCloudID: map[string]string{"sg-app": "aws_security_group.app"},
+		}
+		res, findings := NewTTDRIFT002().Evaluate(ctx)
+		if res.Status != model.CheckCompleted || len(findings) != 1 {
+			t.Fatalf("expected 1 TT-DRIFT-002 finding for broad prefix list only, got res=%+v findings=%+v", res, findings)
+		}
+		if findings[0].MatchRuleKey != "tcp:8080-8080:prefix_list:pl-open123" || !strings.Contains(findings[0].Evidence.Live, "0.0.0.0/0") {
+			t.Fatalf("unexpected TT-DRIFT-002 prefix list finding: %+v", findings[0])
+		}
+	})
+
+	t.Run("private-declared vs live-public EKS triggers TT-DRIFT-003 only and plan fix triggers TT-DRIFT-001 only", func(t *testing.T) {
+		makeEKSCtx := func(statePublic bool) *EvalContext {
+			declared := makeBaseVPCSnapshot(model.LayerDeclared)
+			state := makeBaseVPCSnapshot(model.LayerState)
+			live := makeBaseVPCSnapshot(model.LayerLive)
+
+			declared.Workloads["prod-eks"] = &model.Workload{
+				LogicalKey:           "prod-eks",
+				CloudID:              "prod-eks",
+				TerraformAddress:     "aws_eks_cluster.prod",
+				Kind:                 "eks",
+				VPCKey:               "vpc-1",
+				SubnetKeys:           []string{"sub-priv"},
+				Port:                 6443,
+				ClusterName:          "prod-eks",
+				EndpointPublicAccess: false,
+				OriginLayer:          model.LayerDeclared,
+			}
+			state.Workloads["prod-eks"] = &model.Workload{
+				LogicalKey:           "prod-eks",
+				CloudID:              "prod-eks",
+				TerraformAddress:     "aws_eks_cluster.prod",
+				Kind:                 "eks",
+				VPCKey:               "vpc-1",
+				SubnetKeys:           []string{"sub-priv"},
+				Port:                 6443,
+				ClusterName:          "prod-eks",
+				EndpointPublicAccess: statePublic,
+				PublicAccessCIDRs:    []string{"0.0.0.0/0"},
+				OriginLayer:          model.LayerState,
+			}
+			live.Workloads["eks:prod-eks"] = &model.Workload{
+				LogicalKey:           "eks:prod-eks",
+				CloudID:              "prod-eks",
+				Kind:                 "eks",
+				VPCKey:               "vpc-1",
+				SubnetKeys:           []string{"sub-priv"},
+				Port:                 6443,
+				ClusterName:          "prod-eks",
+				EndpointPublicAccess: true,
+				PublicAccessCIDRs:    []string{"0.0.0.0/0"},
+				OriginLayer:          model.LayerLive,
+			}
+			return &EvalContext{
+				Declared:         declared,
+				State:            state,
+				Live:             live,
+				AddressByCloudID: map[string]string{"prod-eks": "aws_eks_cluster.prod"},
+			}
+		}
+
+		// ClickOps drift: declared=false, state=false, live=true -> TT-DRIFT-003 only.
+		ctxDrift := makeEKSCtx(false)
+		_, f1 := NewTTDRIFT001().Evaluate(ctxDrift)
+		res3, f3 := NewTTDRIFT003().Evaluate(ctxDrift)
+		if len(f1) != 0 {
+			t.Fatalf("expected 0 TT-DRIFT-001 findings for ClickOps EKS drift, got %+v", f1)
+		}
+		if res3.Status != model.CheckCompleted || len(f3) != 1 {
+			t.Fatalf("expected 1 TT-DRIFT-003 finding for EKS drift, got res=%+v findings=%+v", res3, f3)
+		}
+		if f3[0].Resource.Type != "aws_eks_cluster" || !strings.Contains(f3[0].Evidence.Live, "endpoint_public_access changed from false to true") {
+			t.Fatalf("unexpected EKS TT-DRIFT-003 finding: %+v", f3[0])
+		}
+
+		// Unapplied fix: declared=false, state=true, live=true -> TT-DRIFT-001 only.
+		ctxFix := makeEKSCtx(true)
+		res1, f1 := NewTTDRIFT001().Evaluate(ctxFix)
+		_, f3 = NewTTDRIFT003().Evaluate(ctxFix)
+		if res1.Status != model.CheckCompleted || len(f1) != 1 {
+			t.Fatalf("expected 1 TT-DRIFT-001 finding for unapplied EKS fix, got res=%+v findings=%+v", res1, f1)
+		}
+		if f1[0].Resource.Type != "aws_eks_cluster" || !strings.Contains(f1[0].Evidence.Declared, "endpoint_public_access=false") {
+			t.Fatalf("unexpected EKS TT-DRIFT-001 finding: %+v", f1[0])
+		}
+		if len(f3) != 0 {
+			t.Fatalf("expected 0 TT-DRIFT-003 findings for unapplied EKS fix, got %+v", f3)
+		}
+	})
+
+	t.Run("custom PortPolicy controls TT-DRIFT-001 and TT-DRIFT-002 sensitivity", func(t *testing.T) {
+		policy, err := model.NewPortPolicy("merge", []int{9092}, nil, []int{22})
+		if err != nil {
+			t.Fatalf("NewPortPolicy error: %v", err)
+		}
+		declared := makeBaseVPCSnapshot(model.LayerDeclared)
+		live := makeBaseVPCSnapshot(model.LayerLive)
+
+		declared.SecurityGroups["sg-kafka"] = &model.SecurityGroup{
+			LogicalKey:       "sg-kafka",
+			CloudID:          "sg-kafka",
+			TerraformAddress: "aws_security_group.kafka",
+			VPCKey:           "vpc-1",
+			OriginLayer:      model.LayerDeclared,
+		}
+		live.SecurityGroups["sg-kafka"] = &model.SecurityGroup{
+			LogicalKey:  "sg-kafka",
+			CloudID:     "sg-kafka",
+			VPCKey:      "vpc-1",
+			OriginLayer: model.LayerLive,
+			IngressRules: []model.IngressRule{
+				{SGKey: "sg-kafka", Protocol: "tcp", FromPort: 9092, ToPort: 9092, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+				{SGKey: "sg-kafka", Protocol: "tcp", FromPort: 22, ToPort: 22, TargetType: "cidr_v4", CanonicalTarget: "0.0.0.0/0", OriginLayer: model.LayerLive},
+			},
+		}
+
+		ctx := &EvalContext{
+			Declared:         declared,
+			Live:             live,
+			AddressByCloudID: map[string]string{"sg-kafka": "aws_security_group.kafka"},
+			PortPolicy:       &policy,
+		}
+		_, f1 := NewTTDRIFT001().Evaluate(ctx)
+		if len(f1) != 1 || f1[0].MatchPort != 9092 || f1[0].Severity != model.SeverityCritical {
+			t.Fatalf("expected 1 CRITICAL TT-DRIFT-001 finding for custom Tier1 port 9092 only, got %+v", f1)
+		}
+	})
+}
