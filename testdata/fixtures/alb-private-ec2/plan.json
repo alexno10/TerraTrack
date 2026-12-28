@@ -1,0 +1,252 @@
+{
+  "format_version": "1.2",
+  "configuration": {
+    "provider_config": {
+      "aws": {
+        "name": "aws",
+        "expressions": {
+          "region": {
+            "constant_value": "us-east-1"
+          }
+        }
+      }
+    }
+  },
+  "planned_values": {
+    "root_module": {
+      "resources": [
+        {
+          "address": "aws_vpc.main",
+          "mode": "managed",
+          "type": "aws_vpc",
+          "name": "main",
+          "values": {
+            "id": "vpc-albpriv01",
+            "cidr_block": "10.80.0.0/16"
+          }
+        },
+        {
+          "address": "aws_internet_gateway.main",
+          "mode": "managed",
+          "type": "aws_internet_gateway",
+          "name": "main",
+          "values": {
+            "id": "igw-albpriv01",
+            "vpc_id": "vpc-albpriv01"
+          }
+        },
+        {
+          "address": "aws_subnet.public_a",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "public_a",
+          "values": {
+            "id": "subnet-albpub-a",
+            "vpc_id": "vpc-albpriv01",
+            "cidr_block": "10.80.1.0/24",
+            "availability_zone": "us-east-1a",
+            "map_public_ip_on_launch": true
+          }
+        },
+        {
+          "address": "aws_subnet.public_b",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "public_b",
+          "values": {
+            "id": "subnet-albpub-b",
+            "vpc_id": "vpc-albpriv01",
+            "cidr_block": "10.80.2.0/24",
+            "availability_zone": "us-east-1b",
+            "map_public_ip_on_launch": true
+          }
+        },
+        {
+          "address": "aws_subnet.private",
+          "mode": "managed",
+          "type": "aws_subnet",
+          "name": "private",
+          "values": {
+            "id": "subnet-albpriv01",
+            "vpc_id": "vpc-albpriv01",
+            "cidr_block": "10.80.10.0/24",
+            "availability_zone": "us-east-1a",
+            "map_public_ip_on_launch": false
+          }
+        },
+        {
+          "address": "aws_route_table.public",
+          "mode": "managed",
+          "type": "aws_route_table",
+          "name": "public",
+          "values": {
+            "id": "rtb-albpub01",
+            "vpc_id": "vpc-albpriv01",
+            "route": [
+              {
+                "cidr_block": "0.0.0.0/0",
+                "gateway_id": "igw-albpriv01"
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_route_table_association.public_a",
+          "mode": "managed",
+          "type": "aws_route_table_association",
+          "name": "public_a",
+          "values": {
+            "id": "rtbassoc-albpub-a",
+            "route_table_id": "rtb-albpub01",
+            "subnet_id": "subnet-albpub-a"
+          }
+        },
+        {
+          "address": "aws_route_table_association.public_b",
+          "mode": "managed",
+          "type": "aws_route_table_association",
+          "name": "public_b",
+          "values": {
+            "id": "rtbassoc-albpub-b",
+            "route_table_id": "rtb-albpub01",
+            "subnet_id": "subnet-albpub-b"
+          }
+        },
+        {
+          "address": "aws_route_table.private",
+          "mode": "managed",
+          "type": "aws_route_table",
+          "name": "private",
+          "values": {
+            "id": "rtb-albpriv01",
+            "vpc_id": "vpc-albpriv01",
+            "route": []
+          }
+        },
+        {
+          "address": "aws_route_table_association.private",
+          "mode": "managed",
+          "type": "aws_route_table_association",
+          "name": "private",
+          "values": {
+            "id": "rtbassoc-albpriv01",
+            "route_table_id": "rtb-albpriv01",
+            "subnet_id": "subnet-albpriv01"
+          }
+        },
+        {
+          "address": "aws_security_group.alb",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "alb",
+          "values": {
+            "id": "sg-alb01",
+            "name": "public-alb-sg",
+            "vpc_id": "vpc-albpriv01",
+            "ingress": [
+              {
+                "protocol": "tcp",
+                "from_port": 9200,
+                "to_port": 9200,
+                "cidr_blocks": ["0.0.0.0/0"]
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_security_group.private_ec2",
+          "mode": "managed",
+          "type": "aws_security_group",
+          "name": "private_ec2",
+          "values": {
+            "id": "sg-albpriv-ec2",
+            "name": "private-es-sg",
+            "vpc_id": "vpc-albpriv01",
+            "ingress": [
+              {
+                "protocol": "tcp",
+                "from_port": 9200,
+                "to_port": 9200,
+                "cidr_blocks": [],
+                "security_groups": ["sg-alb01"]
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_instance.private_es",
+          "mode": "managed",
+          "type": "aws_instance",
+          "name": "private_es",
+          "values": {
+            "id": "i-albprivate01",
+            "subnet_id": "subnet-albpriv01",
+            "vpc_security_group_ids": ["sg-albpriv-ec2"],
+            "associate_public_ip_address": false
+          }
+        },
+        {
+          "address": "aws_lb.public",
+          "mode": "managed",
+          "type": "aws_lb",
+          "name": "public",
+          "values": {
+            "id": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/es-public-alb/1111222233334444",
+            "arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/es-public-alb/1111222233334444",
+            "name": "es-public-alb",
+            "load_balancer_type": "application",
+            "internal": false,
+            "subnets": ["subnet-albpub-a", "subnet-albpub-b"],
+            "security_groups": ["sg-alb01"],
+            "dns_name": "es-public-alb-123456789.us-east-1.elb.amazonaws.com"
+          }
+        },
+        {
+          "address": "aws_lb_target_group.es",
+          "mode": "managed",
+          "type": "aws_lb_target_group",
+          "name": "es",
+          "values": {
+            "id": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/es-backend-tg/5555666677778888",
+            "arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/es-backend-tg/5555666677778888",
+            "name": "es-backend-tg",
+            "vpc_id": "vpc-albpriv01",
+            "port": 9200,
+            "protocol": "HTTP",
+            "target_type": "instance"
+          }
+        },
+        {
+          "address": "aws_lb_listener.es",
+          "mode": "managed",
+          "type": "aws_lb_listener",
+          "name": "es",
+          "values": {
+            "id": "arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/es-public-alb/1111222233334444/9999000011112222",
+            "arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:listener/app/es-public-alb/1111222233334444/9999000011112222",
+            "load_balancer_arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/es-public-alb/1111222233334444",
+            "port": 9200,
+            "protocol": "HTTP",
+            "default_action": [
+              {
+                "type": "forward",
+                "target_group_arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/es-backend-tg/5555666677778888"
+              }
+            ]
+          }
+        },
+        {
+          "address": "aws_lb_target_group_attachment.es",
+          "mode": "managed",
+          "type": "aws_lb_target_group_attachment",
+          "name": "es",
+          "values": {
+            "target_group_arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/es-backend-tg/5555666677778888",
+            "target_id": "i-albprivate01",
+            "port": 9200
+          }
+        }
+      ]
+    }
+  }
+}

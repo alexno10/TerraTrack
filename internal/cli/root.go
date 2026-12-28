@@ -12,6 +12,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/alexno10/TerraTrack/internal/config"
 	"github.com/alexno10/TerraTrack/internal/engine"
 	"github.com/alexno10/TerraTrack/internal/ingest/aws"
 	"github.com/alexno10/TerraTrack/internal/ingest/runtime"
@@ -21,7 +22,11 @@ import (
 	"github.com/alexno10/TerraTrack/internal/report"
 )
 
-const DefaultVersion = "0.1.0"
+var (
+	DefaultVersion = "0.2.0"
+	BuildCommit    = ""
+	BuildDate      = ""
+)
 
 // Deps supplies injectable streams, AWS client creation, and version metadata for CLI tests.
 type Deps struct {
@@ -150,12 +155,83 @@ func parseOutputFormat(raw string) (string, error) {
 		return "text", nil
 	case "json":
 		return "json", nil
+	case "sarif":
+		return "sarif", nil
 	default:
 		return "", &ExitError{
 			Code: model.ExitInvalidInput,
-			Err:  fmt.Errorf("invalid output format %q (expected text or json)", raw),
+			Err:  fmt.Errorf("invalid output format %q (expected text, json, or sarif)", raw),
 		}
 	}
+}
+
+func resolveOutputFormat(cmd *cobra.Command, outputFlag, formatFlag string) (string, error) {
+	outputChanged := cmd != nil && cmd.Flags().Changed("output")
+	formatChanged := cmd != nil && cmd.Flags().Changed("format")
+
+	if outputChanged && formatChanged {
+		outNorm, err := parseOutputFormat(outputFlag)
+		if err != nil {
+			return "", err
+		}
+		fmtNorm, err := parseOutputFormat(formatFlag)
+		if err != nil {
+			return "", err
+		}
+		if outNorm != fmtNorm {
+			return "", &ExitError{
+				Code: model.ExitInvalidInput,
+				Err:  fmt.Errorf("conflicting output format flags: --output=%q and --format=%q", outNorm, fmtNorm),
+			}
+		}
+		return outNorm, nil
+	}
+	if formatChanged {
+		return parseOutputFormat(formatFlag)
+	}
+	return parseOutputFormat(outputFlag)
+}
+
+func loadConfig(configPath string, noConfig bool) (*config.Config, string, error) {
+	trimmed := strings.TrimSpace(configPath)
+	if trimmed != "" && noConfig {
+		return nil, "", &ExitError{
+			Code: model.ExitInvalidInput,
+			Err:  errors.New("--config and --no-config are mutually exclusive"),
+		}
+	}
+	if noConfig {
+		return nil, "", nil
+	}
+	if trimmed != "" {
+		cfg, err := config.LoadFile(trimmed)
+		if err != nil {
+			return nil, "", &ExitError{Code: model.ExitInvalidInput, Err: err}
+		}
+		return cfg, trimmed, nil
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, "", nil
+	}
+	found, ok := config.Discover(cwd)
+	if !ok {
+		return nil, "", nil
+	}
+	cfg, err := config.LoadFile(found)
+	if err != nil {
+		return nil, "", &ExitError{Code: model.ExitInvalidInput, Err: err}
+	}
+	return cfg, found, nil
+}
+
+func resolveFailOn(cmd *cobra.Command, failOnRaw string, cfg *config.Config) (model.Severity, error) {
+	if (cmd == nil || !cmd.Flags().Changed("fail-on")) && cfg != nil {
+		if cfgFailOn, ok := cfg.FailOnSeverity(); ok {
+			return cfgFailOn, nil
+		}
+	}
+	return parseFailOn(failOnRaw)
 }
 
 func parsePositiveDuration(flagName, raw string) (time.Duration, error) {
@@ -176,17 +252,23 @@ func parsePositiveDuration(flagName, raw string) (time.Duration, error) {
 }
 
 func renderReport(out io.Writer, rep *model.Report, format string, compact, noColor, noTimestamp bool) error {
-	if format == "json" {
+	switch format {
+	case "json":
 		return report.WriteJSON(out, rep, noTimestamp)
+	case "sarif":
+		return report.WriteSARIF(out, rep, noTimestamp)
+	default:
+		return report.WriteText(out, rep, report.TextOptions{
+			Compact: compact,
+			NoColor: noColor,
+		})
 	}
-	return report.WriteText(out, rep, report.TextOptions{
-		Compact: compact,
-		NoColor: noColor,
-	})
 }
 
 type assuranceRequest struct {
 	mode             engine.CommandMode
+	configPath       string
+	noConfig         bool
 	planPath         string
 	statePath        string
 	live             bool
@@ -196,35 +278,77 @@ type assuranceRequest struct {
 	vpcIDs           []string
 	runtimeEvidence  string
 	cwLogGroup       string
+	s3Bucket         string
+	s3Prefix         string
+	athenaDB         string
+	athenaTable      string
+	athenaOutput     string
+	athenaWorkgroup  string
 	runtimeWindow    string
 	runtimeMinWindow string
 	cwTimeout        string
 	failOn           string
 	outputFormat     string
+	formatFlag       string
 	compact          bool
 	noColor          bool
 	noTimestamp      bool
 }
 
-func runAssurance(ctx context.Context, deps Deps, req assuranceRequest) error {
-	failOn, err := parseFailOn(req.failOn)
+func runAssurance(ctx context.Context, cmd *cobra.Command, deps Deps, req assuranceRequest) error {
+	outFormat, err := resolveOutputFormat(cmd, req.outputFormat, req.formatFlag)
 	if err != nil {
 		return err
 	}
-	outFormat, err := parseOutputFormat(req.outputFormat)
-	if err != nil {
-		return err
-	}
-	if req.runtimeEvidence != "" && req.cwLogGroup != "" {
+	if cmd != nil && cmd.Flags().Changed("config") && req.noConfig {
 		return &ExitError{
 			Code: model.ExitInvalidInput,
-			Err:  errors.New("--runtime-evidence and --runtime-cw-log-group are mutually exclusive"),
+			Err:  errors.New("--config and --no-config are mutually exclusive"),
 		}
 	}
-	if req.cwLogGroup != "" && !req.live {
+	cfg, resolvedConfigPath, err := loadConfig(req.configPath, req.noConfig)
+	if err != nil {
+		return err
+	}
+	failOn, err := resolveFailOn(cmd, req.failOn, cfg)
+	if err != nil {
+		return err
+	}
+
+	runtimeSources := 0
+	if req.runtimeEvidence != "" {
+		runtimeSources++
+	}
+	if req.cwLogGroup != "" {
+		runtimeSources++
+	}
+	if req.s3Bucket != "" {
+		runtimeSources++
+	}
+	if req.athenaDB != "" || req.athenaTable != "" {
+		runtimeSources++
+	}
+	if runtimeSources > 1 {
 		return &ExitError{
 			Code: model.ExitInvalidInput,
-			Err:  errors.New("--runtime-cw-log-group requires --live"),
+			Err:  errors.New("only one runtime evidence source may be specified: --runtime-evidence, --runtime-cw-log-group, --runtime-s3-bucket, or --runtime-athena-database/--runtime-athena-table"),
+		}
+	}
+	if (req.athenaDB != "") != (req.athenaTable != "") {
+		return &ExitError{
+			Code: model.ExitInvalidInput,
+			Err:  errors.New("--runtime-athena-database and --runtime-athena-table must both be set"),
+		}
+	}
+	if (req.cwLogGroup != "" || req.s3Bucket != "" || req.athenaDB != "") && !req.live {
+		return &ExitError{
+			Code: model.ExitInvalidInput,
+			Err:  errors.New("--live is required for cloud runtime Flow Log queries"),
+		}
+	}
+	if req.s3Bucket != "" {
+		if _, _, err := runtime.ParseS3Location(req.s3Bucket, req.s3Prefix); err != nil {
+			return &ExitError{Code: model.ExitInvalidInput, Err: err}
 		}
 	}
 	rtWindow, err := parsePositiveDuration("--runtime-window", req.runtimeWindow)
@@ -303,7 +427,7 @@ func runAssurance(ctx context.Context, deps Deps, req assuranceRequest) error {
 			_, _ = fmt.Fprintf(deps.Err, "warning: AWS collector %s\n", ce.Error())
 		}
 
-		// Guard account/region before issuing CloudWatch Logs Insights queries.
+		// Guard account/region before issuing cloud runtime Flow Log queries.
 		if alignErr := engine.ValidateAccountRegionAlignment(engine.RunOptions{
 			Mode:  req.mode,
 			Plan:  planBundle,
@@ -348,12 +472,87 @@ func runAssurance(ctx context.Context, deps Deps, req assuranceRequest) error {
 				}
 			}
 		}
+
+		if req.s3Bucket != "" {
+			runtimeSource = "aws_vpc_flow_logs_s3"
+			eniIDs := extractTargetENIs(liveRes.Snapshot)
+			if len(eniIDs) == 0 {
+				_, _ = fmt.Fprintf(deps.Err, "warning: skipping S3 Flow Logs query for %s: no unambiguously resolved target ENIs\n", req.s3Bucket)
+				end := time.Now().UTC()
+				runtimeEv = &model.RuntimeEvidence{
+					SchemaVersion:   "v1",
+					Source:          "aws_vpc_flow_logs_s3",
+					AccountID:       liveRes.AccountID,
+					Region:          liveRes.Region,
+					Window:          model.TimeWindow{Start: end.Add(-rtWindow), End: end},
+					FlowLogCoverage: slices.Clone(liveRes.Snapshot.FlowLogCoverages),
+				}
+			} else {
+				ev, qErr := runtime.QueryS3FlowLogs(ctx, clients.S3, runtime.S3QueryOptions{
+					Bucket:    req.s3Bucket,
+					Prefix:    req.s3Prefix,
+					AccountID: liveRes.AccountID,
+					Region:    liveRes.Region,
+					ENIIDs:    eniIDs,
+					Window:    rtWindow,
+					Timeout:   cwTimeout,
+					Coverages: liveRes.Snapshot.FlowLogCoverages,
+				})
+				if qErr != nil {
+					_, _ = fmt.Fprintf(deps.Err, "warning: runtime S3 Flow Logs query failed: %v\n", qErr)
+					runtimeErr = qErr
+				} else {
+					runtimeEv = ev
+				}
+			}
+		}
+
+		if req.athenaDB != "" {
+			runtimeSource = "aws_vpc_flow_logs_athena"
+			eniIDs := extractTargetENIs(liveRes.Snapshot)
+			if len(eniIDs) == 0 {
+				_, _ = fmt.Fprintf(deps.Err, "warning: skipping Athena Flow Logs query for %s.%s: no unambiguously resolved target ENIs\n", req.athenaDB, req.athenaTable)
+				end := time.Now().UTC()
+				runtimeEv = &model.RuntimeEvidence{
+					SchemaVersion:   "v1",
+					Source:          "aws_vpc_flow_logs_athena",
+					AccountID:       liveRes.AccountID,
+					Region:          liveRes.Region,
+					Window:          model.TimeWindow{Start: end.Add(-rtWindow), End: end},
+					FlowLogCoverage: slices.Clone(liveRes.Snapshot.FlowLogCoverages),
+				}
+			} else {
+				hasDir, hasFlags := flowLogFieldSupport(liveRes.Snapshot.FlowLogCoverages)
+				ev, qErr := runtime.QueryAthenaFlowLogs(ctx, clients.Athena, runtime.AthenaQueryOptions{
+					Database:         req.athenaDB,
+					Table:            req.athenaTable,
+					OutputLocation:   req.athenaOutput,
+					Workgroup:        req.athenaWorkgroup,
+					AccountID:        liveRes.AccountID,
+					Region:           liveRes.Region,
+					ENIIDs:           eniIDs,
+					Window:           rtWindow,
+					Timeout:          cwTimeout,
+					HasFlowDirection: hasDir,
+					HasTCPFlags:      hasFlags,
+					Coverages:        liveRes.Snapshot.FlowLogCoverages,
+				})
+				if qErr != nil {
+					_, _ = fmt.Fprintf(deps.Err, "warning: runtime Athena Flow Logs query failed: %v\n", qErr)
+					runtimeErr = qErr
+				} else {
+					runtimeEv = ev
+				}
+			}
+		}
 	}
 
 	rep, exitCode, err := engine.Run(engine.RunOptions{
 		Mode:             req.mode,
 		PlanPath:         req.planPath,
 		StatePath:        req.statePath,
+		ConfigPath:       resolvedConfigPath,
+		Config:           cfg,
 		Plan:             planBundle,
 		State:            stateBundle,
 		Live:             liveRes,
@@ -366,6 +565,10 @@ func runAssurance(ctx context.Context, deps Deps, req assuranceRequest) error {
 	})
 	if err != nil {
 		return &ExitError{Code: exitCode, Err: err}
+	}
+
+	for _, w := range rep.Warnings {
+		_, _ = fmt.Fprintf(deps.Err, "warning: %s\n", w)
 	}
 
 	if err := renderReport(deps.Out, rep, outFormat, req.compact, req.noColor, req.noTimestamp); err != nil {
@@ -407,6 +610,21 @@ func collectPlanStateVPCIDs(plan *tfplan.PlanBundle, state *tfstate.StateBundle,
 		for _, igw := range snap.InternetGateways {
 			if igw != nil {
 				addVPCID(igw.VPCKey)
+			}
+		}
+		for _, nacl := range snap.NetworkACLs {
+			if nacl != nil {
+				addVPCID(nacl.VPCKey)
+			}
+		}
+		for _, lb := range snap.LoadBalancers {
+			if lb != nil {
+				addVPCID(lb.VPCKey)
+			}
+		}
+		for _, tg := range snap.TargetGroups {
+			if tg != nil {
+				addVPCID(tg.VPCKey)
 			}
 		}
 		for _, sg := range snap.SecurityGroups {

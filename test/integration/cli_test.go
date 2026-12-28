@@ -2,11 +2,14 @@ package integration_test
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"go/parser"
 	"go/token"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -15,14 +18,19 @@ import (
 	"time"
 
 	awssdk "github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/service/athena"
+	athenatypes "github.com/aws/aws-sdk-go-v2/service/athena/types"
 	"github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs"
 	cwtypes "github.com/aws/aws-sdk-go-v2/service/cloudwatchlogs/types"
 	"github.com/aws/aws-sdk-go-v2/service/ec2"
 	ec2types "github.com/aws/aws-sdk-go-v2/service/ec2/types"
 	"github.com/aws/aws-sdk-go-v2/service/rds"
 	rdstypes "github.com/aws/aws-sdk-go-v2/service/rds/types"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
 	"github.com/aws/smithy-go"
+	"github.com/parquet-go/parquet-go"
 
 	"github.com/alexno10/TerraTrack/internal/cli"
 	"github.com/alexno10/TerraTrack/internal/ingest/aws"
@@ -101,12 +109,14 @@ func findCheck(rep model.Report, id string) (model.CheckResult, bool) {
 func TestScanZeroNetworkGuarantee(t *testing.T) {
 	root := repoRoot(t)
 	checkNoAWSImports(t, filepath.Join(root, "internal", "cli", "scan.go"))
-	reportFiles, err := filepath.Glob(filepath.Join(root, "internal", "report", "*.go"))
-	if err != nil || len(reportFiles) == 0 {
-		t.Fatalf("glob report files: %v (count=%d)", err, len(reportFiles))
-	}
-	for _, f := range reportFiles {
-		checkNoAWSImports(t, f)
+	for _, pkgDir := range []string{"report", "config", "graph", "rules"} {
+		files, err := filepath.Glob(filepath.Join(root, "internal", pkgDir, "*.go"))
+		if err != nil || len(files) == 0 {
+			t.Fatalf("glob internal/%s files: %v (count=%d)", pkgDir, err, len(files))
+		}
+		for _, f := range files {
+			checkNoAWSImports(t, f)
+		}
 	}
 
 	panicFactory := func(ctx context.Context, region, profile string) (*aws.Clients, error) {
@@ -629,6 +639,104 @@ func TestDoctorAndVersionCommands(t *testing.T) {
 		}
 	})
 
+	t.Run("version_default_and_build_metadata", func(t *testing.T) {
+		origCommit, origDate := cli.BuildCommit, cli.BuildDate
+		t.Cleanup(func() {
+			cli.BuildCommit = origCommit
+			cli.BuildDate = origDate
+		})
+
+		cli.BuildCommit = ""
+		cli.BuildDate = ""
+		var stdout, stderr bytes.Buffer
+		cmd := cli.NewRootCmd(cli.Deps{Out: &stdout, Err: &stderr, NewAWSClients: panicFactory})
+		cmd.SetArgs([]string{"version"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("default version failed: %v", err)
+		}
+		if got := stdout.String(); got != "terratrack "+cli.DefaultVersion+"\n" {
+			t.Fatalf("default version stdout = %q, want %q", got, "terratrack "+cli.DefaultVersion+"\n")
+		}
+		if cli.DefaultVersion != "0.2.0" {
+			t.Fatalf("DefaultVersion = %q, want 0.2.0", cli.DefaultVersion)
+		}
+
+		cli.BuildCommit = "abc1234"
+		cli.BuildDate = "2026-12-28T00:00:00Z"
+		stdout.Reset()
+		stderr.Reset()
+		cmd = cli.NewRootCmd(cli.Deps{Out: &stdout, Err: &stderr, NewAWSClients: panicFactory})
+		cmd.SetArgs([]string{"version"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("build metadata version failed: %v", err)
+		}
+		want := "terratrack 0.2.0 (commit=abc1234, built=2026-12-28T00:00:00Z)\n"
+		if got := stdout.String(); got != want {
+			t.Fatalf("build metadata version stdout = %q, want %q", got, want)
+		}
+	})
+
+	t.Run("doctor_s3_and_athena_probes", func(t *testing.T) {
+		mock := loadMockLive(t, fixturePath(t, "clickops-shadow", "live.json"))
+		mock.s3 = &fakeS3{}
+		mock.athena = &fakeAthena{}
+
+		res := runCLI(t, mock.factory(),
+			"doctor",
+			"--runtime-s3-bucket", "s3://flow-logs-bucket/awslogs",
+			"--runtime-s3-prefix", "us-east-1",
+			"--runtime-athena-database", "flow_logs_db",
+			"--runtime-athena-workgroup", "secops",
+			"-o", "json",
+		)
+		if res.code != model.ExitClean {
+			t.Fatalf("expected exit 0, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		var doc model.DoctorResult
+		if err := json.Unmarshal([]byte(res.stdout), &doc); err != nil {
+			t.Fatalf("decode doctor json: %v\nstdout:\n%s", err, res.stdout)
+		}
+		if !doc.AllOK {
+			t.Fatalf("expected AllOK=true, got %+v", doc)
+		}
+		if mock.s3.lastBucket != "flow-logs-bucket" || mock.s3.lastPrefix != "awslogs/us-east-1" {
+			t.Fatalf("unexpected S3 probe args: bucket=%q prefix=%q", mock.s3.lastBucket, mock.s3.lastPrefix)
+		}
+		if mock.athena.lastWorkgroup != "secops" {
+			t.Fatalf("unexpected Athena workgroup probe: %q", mock.athena.lastWorkgroup)
+		}
+		foundS3, foundAthena := false, false
+		for _, p := range doc.Probes {
+			if p.Action == "s3:ListObjectsV2" && p.Status == "ok" {
+				foundS3 = true
+			}
+			if p.Action == "athena:GetWorkGroup" && p.Status == "ok" {
+				foundAthena = true
+			}
+		}
+		if !foundS3 || !foundAthena {
+			t.Fatalf("expected ok probes for s3:ListObjectsV2 and athena:GetWorkGroup, got %+v", doc.Probes)
+		}
+
+		mock.s3.listErr = &smithy.GenericAPIError{Code: "AccessDenied", Message: "Access Denied"}
+		resDenied := runCLI(t, mock.factory(),
+			"doctor",
+			"--runtime-s3-bucket", "flow-logs-bucket",
+			"-o", "json",
+		)
+		if resDenied.code != model.ExitAssuranceIncomplete {
+			t.Fatalf("expected exit 4 on S3 AccessDenied in doctor, got %d (err=%v)", resDenied.code, resDenied.err)
+		}
+	})
+
+	t.Run("doctor_rejects_sarif", func(t *testing.T) {
+		mock := loadMockLive(t, fixturePath(t, "clickops-shadow", "live.json"))
+		res := runCLI(t, mock.factory(), "doctor", "-o", "sarif")
+		if res.code != model.ExitInvalidInput {
+			t.Fatalf("expected exit 2 for doctor -o sarif, got %d (err=%v)", res.code, res.err)
+		}
+	})
+
 	t.Run("doctor_ok", func(t *testing.T) {
 		mock := loadMockLive(t, fixturePath(t, "clickops-shadow", "live.json"))
 		res := runCLI(t, mock.factory(), "doctor", "-o", "json")
@@ -904,6 +1012,8 @@ type mockLiveHarness struct {
 	ec2    *fakeEC2
 	rds    *fakeRDS
 	cw     *fakeCWLogs
+	s3     *fakeS3
+	athena *fakeAthena
 }
 
 func loadMockLive(t *testing.T, path string) *mockLiveHarness {
@@ -931,13 +1041,20 @@ func (h *mockLiveHarness) factory() func(ctx context.Context, region, profile st
 		if region != "" {
 			reg = region
 		}
-		return &aws.Clients{
+		clients := &aws.Clients{
 			STS:    h.sts,
 			EC2:    h.ec2,
 			RDS:    h.rds,
 			CWLogs: h.cw,
 			Region: reg,
-		}, nil
+		}
+		if h.s3 != nil {
+			clients.S3 = h.s3
+		}
+		if h.athena != nil {
+			clients.Athena = h.athena
+		}
+		return clients, nil
 	}
 }
 
@@ -1226,4 +1343,893 @@ func (f *fakeCWLogs) GetQueryResults(ctx context.Context, in *cloudwatchlogs.Get
 
 func (f *fakeCWLogs) DescribeLogGroups(ctx context.Context, in *cloudwatchlogs.DescribeLogGroupsInput, optFns ...func(*cloudwatchlogs.Options)) (*cloudwatchlogs.DescribeLogGroupsOutput, error) {
 	return &cloudwatchlogs.DescribeLogGroupsOutput{}, nil
+}
+
+type fakeS3 struct {
+	listCalled bool
+	lastBucket string
+	lastPrefix string
+	listErr    error
+	getErr     error
+	objects    map[string][]byte
+}
+
+func (f *fakeS3) ListObjectsV2(ctx context.Context, in *s3.ListObjectsV2Input, optFns ...func(*s3.Options)) (*s3.ListObjectsV2Output, error) {
+	f.listCalled = true
+	f.lastBucket = awssdk.ToString(in.Bucket)
+	f.lastPrefix = awssdk.ToString(in.Prefix)
+	if f.listErr != nil {
+		return nil, f.listErr
+	}
+	var keys []string
+	for k := range f.objects {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	contents := make([]s3types.Object, 0, len(keys))
+	for _, k := range keys {
+		contents = append(contents, s3types.Object{
+			Key:  awssdk.String(k),
+			Size: awssdk.Int64(int64(len(f.objects[k]))),
+		})
+	}
+	return &s3.ListObjectsV2Output{Contents: contents}, nil
+}
+
+func (f *fakeS3) GetObject(ctx context.Context, in *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error) {
+	if f.getErr != nil {
+		return nil, f.getErr
+	}
+	key := awssdk.ToString(in.Key)
+	data, ok := f.objects[key]
+	if !ok {
+		return nil, fmt.Errorf("mock s3 object not found: %s", key)
+	}
+	return &s3.GetObjectOutput{Body: io.NopCloser(bytes.NewReader(data))}, nil
+}
+
+type fakeAthena struct {
+	startCalled   bool
+	lastQuery     string
+	lastDatabase  string
+	lastOutput    string
+	lastWorkgroup string
+	startErr      error
+	execState     athenatypes.QueryExecutionState
+	stateReason   string
+	rows          []athenatypes.Row
+	workgroupErr  error
+}
+
+func (f *fakeAthena) StartQueryExecution(ctx context.Context, in *athena.StartQueryExecutionInput, optFns ...func(*athena.Options)) (*athena.StartQueryExecutionOutput, error) {
+	f.startCalled = true
+	f.lastQuery = awssdk.ToString(in.QueryString)
+	if in.QueryExecutionContext != nil {
+		f.lastDatabase = awssdk.ToString(in.QueryExecutionContext.Database)
+	}
+	if in.ResultConfiguration != nil {
+		f.lastOutput = awssdk.ToString(in.ResultConfiguration.OutputLocation)
+	}
+	f.lastWorkgroup = awssdk.ToString(in.WorkGroup)
+	if f.startErr != nil {
+		return nil, f.startErr
+	}
+	return &athena.StartQueryExecutionOutput{QueryExecutionId: awssdk.String("athena-exec-1")}, nil
+}
+
+func (f *fakeAthena) GetQueryExecution(ctx context.Context, in *athena.GetQueryExecutionInput, optFns ...func(*athena.Options)) (*athena.GetQueryExecutionOutput, error) {
+	state := f.execState
+	if state == "" {
+		state = athenatypes.QueryExecutionStateSucceeded
+	}
+	return &athena.GetQueryExecutionOutput{
+		QueryExecution: &athenatypes.QueryExecution{
+			QueryExecutionId: in.QueryExecutionId,
+			Status: &athenatypes.QueryExecutionStatus{
+				State:             state,
+				StateChangeReason: awssdk.String(f.stateReason),
+			},
+		},
+	}, nil
+}
+
+func (f *fakeAthena) GetQueryResults(ctx context.Context, in *athena.GetQueryResultsInput, optFns ...func(*athena.Options)) (*athena.GetQueryResultsOutput, error) {
+	return &athena.GetQueryResultsOutput{
+		ResultSet: &athenatypes.ResultSet{Rows: f.rows},
+	}, nil
+}
+
+func (f *fakeAthena) GetWorkGroup(ctx context.Context, in *athena.GetWorkGroupInput, optFns ...func(*athena.Options)) (*athena.GetWorkGroupOutput, error) {
+	f.lastWorkgroup = awssdk.ToString(in.WorkGroup)
+	if f.workgroupErr != nil {
+		return nil, f.workgroupErr
+	}
+	return &athena.GetWorkGroupOutput{
+		WorkGroup: &athenatypes.WorkGroup{Name: in.WorkGroup},
+	}, nil
+}
+
+func gzipString(t *testing.T, plain string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	if _, err := gw.Write([]byte(plain)); err != nil {
+		t.Fatalf("gzip write: %v", err)
+	}
+	if err := gw.Close(); err != nil {
+		t.Fatalf("gzip close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func writeTestParquet[T any](t *testing.T, rows []T) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := parquet.NewGenericWriter[T](&buf)
+	if _, err := w.Write(rows); err != nil {
+		t.Fatalf("parquet write: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("parquet close: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func athenaRow(vals ...string) athenatypes.Row {
+	data := make([]athenatypes.Datum, len(vals))
+	for i, v := range vals {
+		data[i] = athenatypes.Datum{VarCharValue: awssdk.String(v)}
+	}
+	return athenatypes.Row{Data: data}
+}
+
+type sarifDoc struct {
+	Schema  string `json:"$schema"`
+	Version string `json:"version"`
+	Runs    []struct {
+		Tool struct {
+			Driver struct {
+				Name  string `json:"name"`
+				Rules []struct {
+					ID string `json:"id"`
+				} `json:"rules"`
+			} `json:"driver"`
+		} `json:"tool"`
+		Invocations []struct {
+			ExecutionSuccessful bool   `json:"executionSuccessful"`
+			EndTimeUTC          string `json:"endTimeUtc"`
+		} `json:"invocations"`
+		Results []struct {
+			RuleID       string `json:"ruleId"`
+			Level        string `json:"level"`
+			Suppressions []struct {
+				Kind          string `json:"kind"`
+				Status        string `json:"status"`
+				Justification string `json:"justification"`
+			} `json:"suppressions"`
+		} `json:"results"`
+	} `json:"runs"`
+}
+
+func decodeSARIF(t *testing.T, raw string) sarifDoc {
+	t.Helper()
+	var doc sarifDoc
+	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
+		t.Fatalf("stdout is not valid SARIF JSON: %v\nstdout:\n%s", err, raw)
+	}
+	return doc
+}
+
+func TestSARIFAndFormatAlias(t *testing.T) {
+	plan := fixturePath(t, "fresh-plan-unknowns", "plan.json")
+
+	resFormat := runCLI(t, panicFactory, "scan", plan, "--format", "sarif", "--no-timestamp")
+	resOutput := runCLI(t, panicFactory, "scan", plan, "-o", "sarif", "--no-timestamp")
+
+	if resFormat.code != model.ExitPolicyFailed || resOutput.code != model.ExitPolicyFailed {
+		t.Fatalf("expected exit 1 for both SARIF runs, got %d and %d", resFormat.code, resOutput.code)
+	}
+	if strings.TrimSpace(resFormat.stderr) != "" || strings.TrimSpace(resOutput.stderr) != "" {
+		t.Fatalf("expected empty stderr on SARIF runs, got %q and %q", resFormat.stderr, resOutput.stderr)
+	}
+	if resFormat.stdout != resOutput.stdout {
+		t.Fatalf("expected deterministic byte-identical SARIF between --format and -o:\n--- --format ---\n%s\n--- -o ---\n%s", resFormat.stdout, resOutput.stdout)
+	}
+
+	doc := decodeSARIF(t, resFormat.stdout)
+	if doc.Version != "2.1.0" || !strings.Contains(doc.Schema, "sarif-2.1.0") {
+		t.Fatalf("unexpected SARIF header: version=%q schema=%q", doc.Version, doc.Schema)
+	}
+	if len(doc.Runs) != 1 || doc.Runs[0].Tool.Driver.Name != "TerraTrack" {
+		t.Fatalf("unexpected SARIF runs/tool: %+v", doc.Runs)
+	}
+	if len(doc.Runs[0].Tool.Driver.Rules) != 8 {
+		t.Fatalf("expected 8 SARIF rule descriptors, got %d", len(doc.Runs[0].Tool.Driver.Rules))
+	}
+	if len(doc.Runs[0].Invocations) != 1 || !doc.Runs[0].Invocations[0].ExecutionSuccessful || doc.Runs[0].Invocations[0].EndTimeUTC != "" {
+		t.Fatalf("unexpected SARIF invocation with --no-timestamp: %+v", doc.Runs[0].Invocations)
+	}
+	if len(doc.Runs[0].Results) != 1 || doc.Runs[0].Results[0].RuleID != "TT-NET-001" {
+		t.Fatalf("expected 1 TT-NET-001 SARIF result, got %+v", doc.Runs[0].Results)
+	}
+
+	t.Run("conflicting_output_and_format_exits_2", func(t *testing.T) {
+		for _, args := range [][]string{
+			{"scan", plan, "-o", "json", "--format", "sarif"},
+			{"compare", plan, "-o", "json", "--format", "sarif"},
+			{"analyze", "--live", "-o", "json", "--format", "sarif"},
+		} {
+			res := runCLI(t, panicFactory, args...)
+			if res.code != model.ExitInvalidInput {
+				t.Fatalf("args %v: expected exit 2, got %d (err=%v)", args, res.code, res.err)
+			}
+		}
+	})
+
+	t.Run("matching_output_and_format_succeeds", func(t *testing.T) {
+		res := runCLI(t, panicFactory, "scan", plan, "-o", "JSON", "--format", "json", "--no-timestamp")
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1 on matching format flags, got %d (err=%v)", res.code, res.err)
+		}
+		rep := decodeReport(t, res.stdout)
+		if rep.SchemaVersion != "v1" {
+			t.Fatalf("expected v1 JSON report, got %q", rep.SchemaVersion)
+		}
+	})
+}
+
+func TestConfigFileSupport(t *testing.T) {
+	t.Run("active_suppression_exits_0_and_populates_sarif", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), ".terratrack.yaml")
+		cfgYAML := `version: 1
+suppressions:
+  - rule_id: TT-NET-001
+    resource: aws_instance.app
+    reason: temporary migration window
+    expires: "2099-12-31"
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		plan := fixturePath(t, "fresh-plan-unknowns", "plan.json")
+		resJSON := runCLI(t, panicFactory, "scan", plan, "--config", cfgPath, "-o", "json", "--no-timestamp")
+		if resJSON.code != model.ExitClean {
+			t.Fatalf("expected exit 0 with active suppression, got %d (err=%v, stderr=%q)", resJSON.code, resJSON.err, resJSON.stderr)
+		}
+		if strings.TrimSpace(resJSON.stderr) != "" {
+			t.Fatalf("expected empty stderr with active suppression, got %q", resJSON.stderr)
+		}
+		rep := decodeReport(t, resJSON.stdout)
+		if len(rep.Findings) != 0 || rep.Summary.SuppressedTotal != 1 || len(rep.SuppressedFindings) != 1 {
+			t.Fatalf("expected 0 active and 1 suppressed finding, got active=%d suppressed=%d summary=%+v", len(rep.Findings), len(rep.SuppressedFindings), rep.Summary)
+		}
+		if rep.Inputs.Config != cfgPath {
+			t.Fatalf("expected inputs.config=%q, got %q", cfgPath, rep.Inputs.Config)
+		}
+
+		resSARIF := runCLI(t, panicFactory, "scan", plan, "--config", cfgPath, "--format", "sarif", "--no-timestamp")
+		if resSARIF.code != model.ExitClean {
+			t.Fatalf("expected exit 0 for suppressed SARIF scan, got %d (err=%v)", resSARIF.code, resSARIF.err)
+		}
+		doc := decodeSARIF(t, resSARIF.stdout)
+		if len(doc.Runs) != 1 || len(doc.Runs[0].Results) != 1 {
+			t.Fatalf("expected 1 SARIF result with suppression, got %+v", doc.Runs)
+		}
+		supps := doc.Runs[0].Results[0].Suppressions
+		if len(supps) != 1 || supps[0].Kind != "inSource" || supps[0].Status != "accepted" || !strings.Contains(supps[0].Justification, "temporary migration window") {
+			t.Fatalf("unexpected SARIF suppressions: %+v", supps)
+		}
+	})
+
+	t.Run("expired_suppression_exits_1_and_warns_stderr", func(t *testing.T) {
+		cfgPath := filepath.Join(t.TempDir(), ".terratrack.yaml")
+		cfgYAML := `version: 1
+suppressions:
+  - rule_id: TT-NET-001
+    resource: aws_instance.app
+    reason: old waiver
+    expires: "2020-01-01"
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		plan := fixturePath(t, "fresh-plan-unknowns", "plan.json")
+		res := runCLI(t, panicFactory, "scan", plan, "--config", cfgPath, "-o", "json", "--no-timestamp")
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1 with expired suppression, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		if !strings.Contains(res.stderr, "warning: expired suppression for TT-NET-001") {
+			t.Fatalf("expected expired suppression warning on stderr, got %q", res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		if len(findFindings(rep, "TT-NET-001")) != 1 {
+			t.Fatalf("expected active TT-NET-001 finding, got %+v", rep.Findings)
+		}
+		if len(rep.Warnings) == 0 {
+			t.Fatalf("expected report warnings to include expired suppression")
+		}
+	})
+
+	t.Run("custom_sensitive_port_9092", func(t *testing.T) {
+		dir := t.TempDir()
+		planPath := filepath.Join(dir, "plan.json")
+		const kafkaPlan = `{
+			"format_version": "1.2",
+			"planned_values": {
+				"root_module": {
+					"resources": [
+						{"address": "aws_vpc.main", "mode": "managed", "type": "aws_vpc", "name": "main", "values": {"id": "vpc-kafka01", "cidr_block": "10.91.0.0/16"}},
+						{"address": "aws_internet_gateway.main", "mode": "managed", "type": "aws_internet_gateway", "name": "main", "values": {"id": "igw-kafka01", "vpc_id": "vpc-kafka01"}},
+						{"address": "aws_subnet.pub", "mode": "managed", "type": "aws_subnet", "name": "pub", "values": {"id": "subnet-kafka01", "vpc_id": "vpc-kafka01", "cidr_block": "10.91.1.0/24", "map_public_ip_on_launch": true}},
+						{"address": "aws_route_table.pub", "mode": "managed", "type": "aws_route_table", "name": "pub", "values": {"id": "rtb-kafka01", "vpc_id": "vpc-kafka01", "route": [{"cidr_block": "0.0.0.0/0", "gateway_id": "igw-kafka01"}]}},
+						{"address": "aws_route_table_association.pub", "mode": "managed", "type": "aws_route_table_association", "name": "pub", "values": {"id": "rtbassoc-kafka01", "route_table_id": "rtb-kafka01", "subnet_id": "subnet-kafka01"}},
+						{"address": "aws_security_group.kafka", "mode": "managed", "type": "aws_security_group", "name": "kafka", "values": {"id": "sg-kafka01", "vpc_id": "vpc-kafka01", "name": "kafka-sg", "ingress": [{"protocol": "tcp", "from_port": 9092, "to_port": 9092, "cidr_blocks": ["0.0.0.0/0"]}]}},
+						{"address": "aws_instance.broker", "mode": "managed", "type": "aws_instance", "name": "broker", "values": {"id": "i-kafka01", "subnet_id": "subnet-kafka01", "vpc_security_group_ids": ["sg-kafka01"], "associate_public_ip_address": true}}
+					]
+				}
+			}
+		}`
+		if err := os.WriteFile(planPath, []byte(kafkaPlan), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resDefault := runCLI(t, panicFactory, "scan", planPath, "--no-config", "-o", "json", "--no-timestamp")
+		if resDefault.code != model.ExitClean {
+			t.Fatalf("without custom port 9092: expected exit 0, got %d (stdout=%s)", resDefault.code, resDefault.stdout)
+		}
+
+		cfgPath := filepath.Join(dir, ".terratrack.yaml")
+		cfgYAML := `version: 1
+sensitive_ports:
+  mode: merge
+  tier1: [9092]
+`
+		if err := os.WriteFile(cfgPath, []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		resCustom := runCLI(t, panicFactory, "scan", planPath, "--config", cfgPath, "-o", "json", "--no-timestamp")
+		if resCustom.code != model.ExitPolicyFailed {
+			t.Fatalf("with custom port 9092: expected exit 1, got %d (err=%v, stderr=%q)", resCustom.code, resCustom.err, resCustom.stderr)
+		}
+		rep := decodeReport(t, resCustom.stdout)
+		hits := findFindings(rep, "TT-NET-001")
+		if len(hits) != 1 || hits[0].Severity != model.SeverityCritical || !strings.Contains(hits[0].Title, "tcp/9092") {
+			t.Fatalf("expected CRITICAL TT-NET-001 on tcp/9092, got %+v", hits)
+		}
+	})
+
+	t.Run("severity_override_and_fail_on_precedence", func(t *testing.T) {
+		dir := t.TempDir()
+		plan := fixturePath(t, "mitigated-sg", "plan.json")
+
+		overrideCfg := filepath.Join(dir, "override.yaml")
+		if err := os.WriteFile(overrideCfg, []byte("version: 1\nseverity:\n  overrides:\n    TT-NET-002: high\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res := runCLI(t, panicFactory, "scan", plan, "--config", overrideCfg, "-o", "json", "--no-timestamp")
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1 with TT-NET-002 overridden to high, got %d", res.code)
+		}
+		rep := decodeReport(t, res.stdout)
+		hits := findFindings(rep, "TT-NET-002")
+		if len(hits) != 1 || hits[0].Severity != model.SeverityHigh {
+			t.Fatalf("expected HIGH TT-NET-002, got %+v", hits)
+		}
+
+		failOnCfg := filepath.Join(dir, "failon.yaml")
+		if err := os.WriteFile(failOnCfg, []byte("version: 1\nseverity:\n  fail_on: critical\n  overrides:\n    TT-NET-002: high\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		resCfgFailOn := runCLI(t, panicFactory, "scan", plan, "--config", failOnCfg, "-o", "json", "--no-timestamp")
+		if resCfgFailOn.code != model.ExitClean {
+			t.Fatalf("expected config fail_on=critical to exit 0 for HIGH finding, got %d", resCfgFailOn.code)
+		}
+
+		resCLIOverride := runCLI(t, panicFactory, "scan", plan, "--config", failOnCfg, "--fail-on", "medium", "-o", "json", "--no-timestamp")
+		if resCLIOverride.code != model.ExitPolicyFailed {
+			t.Fatalf("expected explicit CLI --fail-on medium to override config fail_on=critical, got %d", resCLIOverride.code)
+		}
+	})
+
+	t.Run("invalid_yaml_and_mutually_exclusive_flags", func(t *testing.T) {
+		badCfg := filepath.Join(t.TempDir(), "bad.yaml")
+		if err := os.WriteFile(badCfg, []byte("version: 1\nunknown_field: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		plan := fixturePath(t, "mitigated-sg", "plan.json")
+		if res := runCLI(t, panicFactory, "scan", plan, "--config", badCfg); res.code != model.ExitInvalidInput {
+			t.Fatalf("expected exit 2 for invalid YAML, got %d (err=%v)", res.code, res.err)
+		}
+		if res := runCLI(t, panicFactory, "scan", plan, "--config", badCfg, "--no-config"); res.code != model.ExitInvalidInput {
+			t.Fatalf("expected exit 2 for --config + --no-config on scan, got %d (err=%v)", res.code, res.err)
+		}
+		if res := runCLI(t, panicFactory, "compare", plan, "--config", badCfg, "--no-config"); res.code != model.ExitInvalidInput {
+			t.Fatalf("expected exit 2 for --config + --no-config on compare, got %d (err=%v)", res.code, res.err)
+		}
+	})
+
+	t.Run("cwd_discovery_and_no_config_flag", func(t *testing.T) {
+		plan := fixturePath(t, "fresh-plan-unknowns", "plan.json")
+		tmpCwd := t.TempDir()
+		cfgYAML := `version: 1
+suppressions:
+  - rule_id: TT-NET-001
+    resource: aws_instance.app
+    reason: discovered from cwd
+    expires: "2099-12-31"
+`
+		if err := os.WriteFile(filepath.Join(tmpCwd, ".terratrack.yaml"), []byte(cfgYAML), 0o600); err != nil {
+			t.Fatal(err)
+		}
+
+		origWD, err := os.Getwd()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chdir(tmpCwd); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			_ = os.Chdir(origWD)
+		})
+
+		resAuto := runCLI(t, panicFactory, "scan", plan, "-o", "json", "--no-timestamp")
+		if resAuto.code != model.ExitClean {
+			t.Fatalf("expected cwd auto-discovered config to suppress and exit 0, got %d (err=%v, stderr=%q)", resAuto.code, resAuto.err, resAuto.stderr)
+		}
+
+		resNoCfg := runCLI(t, panicFactory, "scan", plan, "--no-config", "-o", "json", "--no-timestamp")
+		if resNoCfg.code != model.ExitPolicyFailed {
+			t.Fatalf("expected --no-config to ignore cwd config and exit 1, got %d (err=%v)", resNoCfg.code, resNoCfg.err)
+		}
+	})
+}
+
+func TestV020Fixtures(t *testing.T) {
+	t.Run("alb-private-ec2", func(t *testing.T) {
+		res := runCLI(t, panicFactory,
+			"scan", fixturePath(t, "alb-private-ec2", "plan.json"),
+			"--no-config", "-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		hits := findFindings(rep, "TT-NET-001")
+		if len(hits) != 1 {
+			t.Fatalf("expected 1 TT-NET-001 finding, got %+v", rep.Findings)
+		}
+		if hits[0].Severity != model.SeverityCritical || hits[0].VerificationStatus != model.VerificationInferred {
+			t.Fatalf("expected CRITICAL inferred TT-NET-001, got %+v", hits[0])
+		}
+		if hits[0].Resource.TerraformAddress != "aws_instance.private_es" {
+			t.Fatalf("expected resource aws_instance.private_es, got %+v", hits[0].Resource)
+		}
+		if !strings.Contains(hits[0].Title, "tcp/9200") || !strings.Contains(hits[0].Evidence.Declared, "es-public-alb") {
+			t.Fatalf("expected ALB 9200 exposure evidence, got title=%q evidence=%q", hits[0].Title, hits[0].Evidence.Declared)
+		}
+	})
+
+	t.Run("nacl-mitigated", func(t *testing.T) {
+		res := runCLI(t, panicFactory,
+			"scan", fixturePath(t, "nacl-mitigated", "plan.json"),
+			"--no-config", "--fail-on", "medium", "-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitClean {
+			t.Fatalf("expected exit 0 under --fail-on medium, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		if len(findFindings(rep, "TT-NET-001")) != 0 {
+			t.Fatalf("expected 0 TT-NET-001 findings, got %+v", rep.Findings)
+		}
+		hits := findFindings(rep, "TT-NET-002")
+		if len(hits) != 1 || hits[0].Severity != model.SeverityLow || hits[0].VerificationStatus != model.VerificationInferred {
+			t.Fatalf("expected 1 LOW inferred TT-NET-002, got %+v", rep.Findings)
+		}
+		if !strings.Contains(hits[0].Title, "NACL") {
+			t.Fatalf("expected NACL mitigation in TT-NET-002 title, got %q", hits[0].Title)
+		}
+	})
+
+	t.Run("prefix-list-eks", func(t *testing.T) {
+		res := runCLI(t, panicFactory,
+			"scan", fixturePath(t, "prefix-list-eks", "plan.json"),
+			"--no-config", "-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		hits := findFindings(rep, "TT-NET-001")
+		if len(hits) != 2 {
+			t.Fatalf("expected 2 TT-NET-001 findings (EC2 prefix list + EKS), got %+v", rep.Findings)
+		}
+		var foundEC2, foundEKS bool
+		for _, f := range hits {
+			switch f.Resource.TerraformAddress {
+			case "aws_instance.db_host":
+				foundEC2 = true
+				if f.Severity != model.SeverityCritical || !strings.Contains(f.Title, "tcp/5432") || !strings.Contains(f.Evidence.Declared, "pl-0123456789abcdef0") {
+					t.Fatalf("unexpected EC2 prefix list finding: %+v", f)
+				}
+			case "aws_eks_cluster.prod":
+				foundEKS = true
+				if f.Severity != model.SeverityHigh || !strings.Contains(f.Title, "tcp/6443") {
+					t.Fatalf("unexpected EKS finding: %+v", f)
+				}
+			}
+		}
+		if !foundEC2 || !foundEKS {
+			t.Fatalf("expected both EC2 and EKS TT-NET-001 findings, got %+v", hits)
+		}
+	})
+}
+
+func newExposedRuntimeLiveHarness() *mockLiveHarness {
+	data := mockLiveFile{
+		AccountID: "123456789012",
+		Region:    "us-east-1",
+		VPCs:      []mockVPC{{ID: "vpc-rt01", CIDR: "10.90.0.0/16"}},
+		Subnets:   []mockSubnet{{ID: "subnet-rt01", VPCID: "vpc-rt01", CIDR: "10.90.1.0/24", AZ: "us-east-1a"}},
+		IGWs:      []mockIGW{{ID: "igw-rt01", VPCID: "vpc-rt01"}},
+		RouteTables: []mockRouteTable{
+			{
+				ID:        "rtb-rt01",
+				VPCID:     "vpc-rt01",
+				SubnetIDs: []string{"subnet-rt01"},
+				Routes:    []mockRoute{{Dest: "0.0.0.0/0", GatewayID: "igw-rt01", State: "active"}},
+			},
+		},
+		SecurityGroups: []mockSG{{ID: "sg-rt01", VPCID: "vpc-rt01", Name: "rt-db-sg"}},
+		SecurityGroupRules: []mockSGRule{
+			{SGID: "sg-rt01", Protocol: "tcp", FromPort: 5432, ToPort: 5432, CIDRIPv4: "0.0.0.0/0"},
+		},
+		Instances: []mockInstance{
+			{
+				ID:        "i-rt01",
+				VPCID:     "vpc-rt01",
+				SubnetID:  "subnet-rt01",
+				SGIDs:     []string{"sg-rt01"},
+				ENIID:     "eni-0a1b2c3d",
+				PrivateIP: "10.90.1.10",
+				PublicIP:  "198.51.100.10",
+			},
+		},
+		FlowLogs: []mockFlowLog{
+			{
+				ResourceID:  "vpc-rt01",
+				Status:      "ACTIVE",
+				TrafficType: "ALL",
+				CreatedAt:   "2020-01-01T00:00:00Z",
+				LogFormat:   "${version} ${interface-id} ${srcaddr} ${dstaddr} ${dstport} ${protocol} ${packets} ${bytes} ${action} ${flow-direction} ${tcp-flags}",
+			},
+		},
+	}
+	return &mockLiveHarness{
+		region: data.Region,
+		sts:    &fakeSTS{accountID: data.AccountID, arn: "arn:aws:iam::123456789012:user/terratrack-test"},
+		ec2:    &fakeEC2{data: data},
+		rds:    &fakeRDS{data: data},
+		cw:     &fakeCWLogs{},
+		s3:     &fakeS3{},
+		athena: &fakeAthena{},
+	}
+}
+
+func TestS3AndAthenaRuntimeFlows(t *testing.T) {
+	now := time.Now().UTC()
+	inWinStart := now.Add(-2 * time.Hour).Unix()
+	inWinEnd := now.Add(-1 * time.Hour).Unix()
+
+	t.Run("s3_gzip_confirmed_tt_net_003", func(t *testing.T) {
+		mock := newExposedRuntimeLiveHarness()
+		key := fmt.Sprintf("awslogs/prod/%s/flow.log.gz", now.Format("2006/01/02"))
+		logContent := strings.Join([]string{
+			"interface-id srcaddr dstaddr dstport protocol packets bytes start end action log-status flow-direction tcp-flags",
+			fmt.Sprintf("eni-0a1b2c3d 203.0.113.42 10.90.1.10 5432 6 25 3200 %d %d ACCEPT OK ingress 2", inWinStart, inWinEnd),
+		}, "\n")
+		mock.s3.objects = map[string][]byte{
+			key: gzipString(t, logContent),
+		}
+
+		res := runCLI(t, mock.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-s3-bucket", "s3://flow-logs-bucket/awslogs",
+			"--runtime-s3-prefix", "prod",
+			"-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		if mock.s3.lastBucket != "flow-logs-bucket" || mock.s3.lastPrefix != "awslogs/prod" {
+			t.Fatalf("unexpected S3 query location: bucket=%q prefix=%q", mock.s3.lastBucket, mock.s3.lastPrefix)
+		}
+		rep := decodeReport(t, res.stdout)
+		if rep.Inputs.RuntimeEvidence.Source != "aws_vpc_flow_logs_s3" {
+			t.Fatalf("expected runtime source aws_vpc_flow_logs_s3, got %q", rep.Inputs.RuntimeEvidence.Source)
+		}
+		hits := findFindings(rep, "TT-NET-003")
+		if len(hits) != 1 || hits[0].Severity != model.SeverityCritical || hits[0].VerificationStatus != model.VerificationConfirmed {
+			t.Fatalf("expected 1 CRITICAL confirmed TT-NET-003, got %+v", rep.Findings)
+		}
+		if !slices.Contains(hits[0].Supersedes, "TT-NET-001") {
+			t.Fatalf("expected TT-NET-003 to supersede TT-NET-001, got %v", hits[0].Supersedes)
+		}
+	})
+
+	t.Run("s3_parquet_confirmed_tt_net_003", func(t *testing.T) {
+		type parquetFlowRow struct {
+			InterfaceID   string `parquet:"interface_id"`
+			SrcAddr       string `parquet:"srcaddr"`
+			DstAddr       string `parquet:"dstaddr"`
+			DstPort       int32  `parquet:"dstport"`
+			Protocol      int32  `parquet:"protocol"`
+			Packets       int64  `parquet:"packets"`
+			Bytes         int64  `parquet:"bytes"`
+			Start         int64  `parquet:"start"`
+			End           int64  `parquet:"end"`
+			Action        string `parquet:"action"`
+			LogStatus     string `parquet:"log_status"`
+			FlowDirection string `parquet:"flow_direction"`
+			TCPFlags      int32  `parquet:"tcp_flags"`
+		}
+
+		mock := newExposedRuntimeLiveHarness()
+		key := fmt.Sprintf("hive/year=%04d/month=%02d/day=%02d/part-000.parquet", now.Year(), int(now.Month()), now.Day())
+		mock.s3.objects = map[string][]byte{
+			key: writeTestParquet(t, []parquetFlowRow{
+				{
+					InterfaceID:   "eni-0a1b2c3d",
+					SrcAddr:       "203.0.113.88",
+					DstAddr:       "10.90.1.10",
+					DstPort:       5432,
+					Protocol:      6,
+					Packets:       40,
+					Bytes:         4800,
+					Start:         inWinStart,
+					End:           inWinEnd,
+					Action:        "ACCEPT",
+					LogStatus:     "OK",
+					FlowDirection: "ingress",
+					TCPFlags:      2,
+				},
+			}),
+		}
+
+		res := runCLI(t, mock.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-s3-bucket", "flow-logs-bucket",
+			"--runtime-s3-prefix", "hive/",
+			"-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		if rep.Inputs.RuntimeEvidence.Source != "aws_vpc_flow_logs_s3" {
+			t.Fatalf("expected runtime source aws_vpc_flow_logs_s3, got %q", rep.Inputs.RuntimeEvidence.Source)
+		}
+		hits := findFindings(rep, "TT-NET-003")
+		if len(hits) != 1 || hits[0].Severity != model.SeverityCritical || hits[0].VerificationStatus != model.VerificationConfirmed {
+			t.Fatalf("expected 1 CRITICAL confirmed TT-NET-003 from Parquet, got %+v", rep.Findings)
+		}
+	})
+
+	t.Run("s3_error_exits_4", func(t *testing.T) {
+		mock := newExposedRuntimeLiveHarness()
+		mock.s3.listErr = errors.New("s3 throttled")
+
+		res := runCLI(t, mock.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-s3-bucket", "flow-logs-bucket",
+			"--fail-on", "none",
+			"-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitAssuranceIncomplete {
+			t.Fatalf("expected exit 4 on S3 error, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		if !strings.Contains(res.stderr, "runtime S3 Flow Logs query failed") {
+			t.Fatalf("expected S3 failure warning on stderr, got %q", res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		if chk, ok := findCheck(rep, "TT-NET-003"); !ok || chk.Status != model.CheckFailed {
+			t.Fatalf("expected TT-NET-003 failed, got %+v", chk)
+		}
+	})
+
+	t.Run("athena_confirmed_tt_net_003", func(t *testing.T) {
+		mock := newExposedRuntimeLiveHarness()
+		mock.athena.rows = []athenatypes.Row{
+			athenaRow("interface_id", "srcaddr", "dstaddr", "dstport", "protocol", "action", "flow_direction", "tcp_flags", "packet_count", "byte_count"),
+			athenaRow("eni-0a1b2c3d", "203.0.113.77", "10.90.1.10", "5432", "6", "ACCEPT", "ingress", "2", "18", "2160"),
+		}
+
+		res := runCLI(t, mock.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-athena-database", "flow_db",
+			"--runtime-athena-table", "vpc_flows",
+			"--runtime-athena-output", "s3://athena-results/out/",
+			"--runtime-athena-workgroup", "secops",
+			"-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitPolicyFailed {
+			t.Fatalf("expected exit 1, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		if !mock.athena.startCalled || !strings.Contains(mock.athena.lastQuery, `"flow_db"."vpc_flows"`) || !strings.Contains(mock.athena.lastQuery, `'eni-0a1b2c3d'`) {
+			t.Fatalf("unexpected Athena query: called=%v query=%q", mock.athena.startCalled, mock.athena.lastQuery)
+		}
+		if mock.athena.lastWorkgroup != "secops" || mock.athena.lastOutput != "s3://athena-results/out/" {
+			t.Fatalf("unexpected Athena options: wg=%q output=%q", mock.athena.lastWorkgroup, mock.athena.lastOutput)
+		}
+		rep := decodeReport(t, res.stdout)
+		if rep.Inputs.RuntimeEvidence.Source != "aws_vpc_flow_logs_athena" {
+			t.Fatalf("expected runtime source aws_vpc_flow_logs_athena, got %q", rep.Inputs.RuntimeEvidence.Source)
+		}
+		hits := findFindings(rep, "TT-NET-003")
+		if len(hits) != 1 || hits[0].Severity != model.SeverityCritical || hits[0].VerificationStatus != model.VerificationConfirmed {
+			t.Fatalf("expected 1 CRITICAL confirmed TT-NET-003 from Athena, got %+v", rep.Findings)
+		}
+	})
+
+	t.Run("athena_error_exits_4", func(t *testing.T) {
+		mock := newExposedRuntimeLiveHarness()
+		mock.athena.startErr = errors.New("athena query rejected")
+
+		res := runCLI(t, mock.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-athena-database", "flow_db",
+			"--runtime-athena-table", "vpc_flows",
+			"--fail-on", "none",
+			"-o", "json", "--no-timestamp",
+		)
+		if res.code != model.ExitAssuranceIncomplete {
+			t.Fatalf("expected exit 4 on Athena error, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+		}
+		if !strings.Contains(res.stderr, "runtime Athena Flow Logs query failed") {
+			t.Fatalf("expected Athena failure warning on stderr, got %q", res.stderr)
+		}
+		rep := decodeReport(t, res.stdout)
+		if chk, ok := findCheck(rep, "TT-NET-003"); !ok || chk.Status != model.CheckFailed {
+			t.Fatalf("expected TT-NET-003 failed, got %+v", chk)
+		}
+	})
+
+	t.Run("skip_s3_and_athena_when_no_target_enis", func(t *testing.T) {
+		mockS3 := loadMockLive(t, fixturePath(t, "ambiguous-rds-eni", "live.json"))
+		mockS3.s3 = &fakeS3{}
+		resS3 := runCLI(t, mockS3.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-s3-bucket", "flow-logs-bucket",
+			"-o", "json", "--no-timestamp",
+		)
+		if mockS3.s3.listCalled {
+			t.Fatalf("expected S3 ListObjectsV2 NOT to be called when no unambiguous target ENIs exist")
+		}
+		if !strings.Contains(resS3.stderr, "no unambiguously resolved target ENIs") {
+			t.Fatalf("expected stderr warning about skipped S3 query, got %q", resS3.stderr)
+		}
+
+		mockAthena := loadMockLive(t, fixturePath(t, "ambiguous-rds-eni", "live.json"))
+		mockAthena.athena = &fakeAthena{}
+		resAthena := runCLI(t, mockAthena.factory(),
+			"analyze", "--live", "--no-config",
+			"--runtime-athena-database", "flow_db",
+			"--runtime-athena-table", "vpc_flows",
+			"-o", "json", "--no-timestamp",
+		)
+		if mockAthena.athena.startCalled {
+			t.Fatalf("expected Athena StartQueryExecution NOT to be called when no unambiguous target ENIs exist")
+		}
+		if !strings.Contains(resAthena.stderr, "no unambiguously resolved target ENIs") {
+			t.Fatalf("expected stderr warning about skipped Athena query, got %q", resAthena.stderr)
+		}
+	})
+
+	t.Run("runtime_flag_validation_exits_2", func(t *testing.T) {
+		plan := fixturePath(t, "exposed-rds", "plan.json")
+		evPath := fixturePath(t, "exposed-rds", "runtime-evidence.json")
+		cases := []struct {
+			name string
+			args []string
+		}{
+			{
+				name: "s3_and_cw_conflict",
+				args: []string{"compare", plan, "--live", "--runtime-s3-bucket", "bkt", "--runtime-cw-log-group", "/aws/vpc/flows"},
+			},
+			{
+				name: "s3_and_athena_conflict",
+				args: []string{"compare", plan, "--live", "--runtime-s3-bucket", "bkt", "--runtime-athena-database", "db", "--runtime-athena-table", "tbl"},
+			},
+			{
+				name: "evidence_and_athena_conflict",
+				args: []string{"compare", plan, "--live", "--runtime-evidence", evPath, "--runtime-athena-database", "db", "--runtime-athena-table", "tbl"},
+			},
+			{
+				name: "athena_db_without_table",
+				args: []string{"compare", plan, "--live", "--runtime-athena-database", "db"},
+			},
+			{
+				name: "athena_table_without_db",
+				args: []string{"compare", plan, "--live", "--runtime-athena-table", "tbl"},
+			},
+			{
+				name: "s3_without_live",
+				args: []string{"compare", plan, "--runtime-s3-bucket", "bkt"},
+			},
+			{
+				name: "athena_without_live",
+				args: []string{"compare", plan, "--runtime-athena-database", "db", "--runtime-athena-table", "tbl"},
+			},
+			{
+				name: "invalid_s3_uri",
+				args: []string{"compare", plan, "--live", "--runtime-s3-bucket", "http://bad-scheme/prefix"},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				res := runCLI(t, panicFactory, tc.args...)
+				if res.code != model.ExitInvalidInput {
+					t.Fatalf("%s: expected exit 2, got %d (err=%v)", tc.name, res.code, res.err)
+				}
+			})
+		}
+	})
+}
+
+func TestCompareLiveScopesVPCFromNACLLBAndTargetGroup(t *testing.T) {
+	dir := t.TempDir()
+	planPath := filepath.Join(dir, "plan.json")
+	const planJSON = `{
+		"format_version": "1.2",
+		"planned_values": {
+			"root_module": {
+				"resources": [
+					{
+						"address": "aws_network_acl.n1",
+						"mode": "managed",
+						"type": "aws_network_acl",
+						"name": "n1",
+						"values": {"id": "acl-v1", "vpc_id": "vpc-nacl01"}
+					},
+					{
+						"address": "aws_lb.l1",
+						"mode": "managed",
+						"type": "aws_lb",
+						"name": "l1",
+						"values": {"id": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/l1/1111", "arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/l1/1111", "vpc_id": "vpc-lb01", "internal": true}
+					},
+					{
+						"address": "aws_lb_target_group.t1",
+						"mode": "managed",
+						"type": "aws_lb_target_group",
+						"name": "t1",
+						"values": {"id": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/t1/2222", "arn": "arn:aws:elasticloadbalancing:us-east-1:123456789012:targetgroup/t1/2222", "vpc_id": "vpc-tg01", "port": 80, "protocol": "HTTP"}
+					}
+				]
+			}
+		}
+	}`
+	if err := os.WriteFile(planPath, []byte(planJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	mock := &mockLiveHarness{
+		region: "us-east-1",
+		sts:    &fakeSTS{accountID: "123456789012", arn: "arn:aws:iam::123456789012:user/terratrack-test"},
+		ec2:    &fakeEC2{data: mockLiveFile{AccountID: "123456789012", Region: "us-east-1"}},
+		rds:    &fakeRDS{},
+		cw:     &fakeCWLogs{},
+	}
+
+	res := runCLI(t, mock.factory(), "compare", planPath, "--live", "--no-config", "-o", "json", "--no-timestamp")
+	if res.code != model.ExitClean {
+		t.Fatalf("expected exit 0, got %d (err=%v, stderr=%q)", res.code, res.err, res.stderr)
+	}
+	want := []string{"vpc-lb01", "vpc-nacl01", "vpc-tg01"}
+	if !slices.Equal(mock.ec2.lastVPCFilter, want) {
+		t.Fatalf("DescribeVpcs filter = %v, want %v", mock.ec2.lastVPCFilter, want)
+	}
 }
